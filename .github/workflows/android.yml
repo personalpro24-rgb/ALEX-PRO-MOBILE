@@ -1,8 +1,8 @@
-name: Build ALEX PRO Mobile
+name: Build ALEX PRO Offline
 on:
   workflow_dispatch:
   push:
-    branches: [android-public-1.6]
+    branches: [android-public-1.7-offline]
 permissions:
   contents: read
 jobs:
@@ -17,43 +17,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Compile and lint
+      - name: Fetch pinned llama.cpp
+        run: |
+          git clone --depth 1 --branch b5046 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
+          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Compile Android APK
         working-directory: android
-        run: gradle --no-daemon assembleDebug assembleRelease lintDebug
-      - name: Upload test APK
+        run: gradle --no-daemon assembleRelease lintRelease
+      - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-1.6-test
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
-      - name: Upload unsigned release for local signing
-        uses: actions/upload-artifact@v4
-        with:
-          name: ALEX-PRO-Mobile-1.6-unsigned
+          name: ALEX-PRO-Mobile-1.7-unsigned
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 7
-      - name: Sign release with persistent private key
-        env:
-          ALEX_SIGNING_KEY: ${{ secrets.ALEX_MOBILE_KEYSTORE_BASE64 }}
-          ALEX_SIGNING_PASSWORD: ${{ secrets.ALEX_MOBILE_KEYSTORE_PASSWORD }}
-        if: ${{ success() }}
-        working-directory: android
-        run: |
-          if [ -z "$ALEX_SIGNING_KEY" ] || [ -z "$ALEX_SIGNING_PASSWORD" ]; then
-            echo "Release signing secrets not configured; test APK only." 
-            exit 0
-          fi
-          trap 'rm -f "$RUNNER_TEMP/alex-signing.p12"' EXIT
-          printf '%s' "$ALEX_SIGNING_KEY" | base64 -d > "$RUNNER_TEMP/alex-signing.p12"
-          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          TOOLS="$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -1)"
-          "$(dirname "$TOOLS")/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/alex-aligned.apk"
-          mkdir -p release
-          "$TOOLS" sign --ks "$RUNNER_TEMP/alex-signing.p12" --ks-key-alias alex-mobile --ks-pass env:ALEX_SIGNING_PASSWORD --key-pass env:ALEX_SIGNING_PASSWORD --out release/ALEX-PRO-Mobile-8.apk "$RUNNER_TEMP/alex-aligned.apk"
-          "$TOOLS" verify --verbose --print-certs release/ALEX-PRO-Mobile-8.apk
-      - name: Upload signed release
-        uses: actions/upload-artifact@v4
-        with:
-          name: ALEX-PRO-Mobile-1.6-release
-          path: android/release/*.apk
-          if-no-files-found: ignore
