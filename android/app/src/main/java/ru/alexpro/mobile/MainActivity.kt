@@ -50,7 +50,7 @@ private data class Message(val role:String,val content:String)
 private class ApiException(val status:Int,message:String,val authExpired:Boolean=false):Exception(message)
 private class PublicApi(context:Context) {
     private val prefs=context.getSharedPreferences("alex_public_v2",Context.MODE_PRIVATE)
-    private val client=OkHttpClient.Builder().connectTimeout(5,TimeUnit.SECONDS).readTimeout(8,TimeUnit.SECONDS).writeTimeout(8,TimeUnit.SECONDS).callTimeout(10,TimeUnit.SECONDS)
+    private val client=OkHttpClient.Builder().connectTimeout(8,TimeUnit.SECONDS).readTimeout(15,TimeUnit.SECONDS).writeTimeout(10,TimeUnit.SECONDS).callTimeout(20,TimeUnit.SECONDS)
         .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
     val server:String get()=prefs.getString("server","https://alexpro.keendns.netcraze.club")!!.trimEnd('/')
     var token:String
@@ -62,7 +62,15 @@ private class PublicApi(context:Context) {
     fun clear(){prefs.edit().remove("session").remove("last_chat").remove("cached_state").remove("cached_chat").commit()}
     fun cached(key:String):JSONObject? = runCatching{JSONObject(prefs.getString(key,"") ?: "")}.getOrNull()
     fun cache(key:String,value:JSONObject){val json=value.toString();if(json.length<=500000)prefs.edit().putString(key,json).apply() else prefs.edit().remove(key).apply()}
-    suspend fun get(path:String):JSONObject=call(path)
+    suspend fun get(path:String):JSONObject {
+        for(attempt in 0..2){
+            try{return call(path)}catch(e:Exception){
+                if(e is CancellationException || !(e is java.io.IOException || (e is ApiException && e.status in listOf(502,503,504))) || attempt==2)throw e
+                delay(500L*(attempt+1))
+            }
+        }
+        error("Нет подключения")
+    }
     suspend fun call(path:String,body:JSONObject?=null,auth:Boolean=true):JSONObject=suspendCancellableCoroutine{continuation->
         val b=Request.Builder().url(server+path).header("Accept","application/json")
         if(auth && token.isNotBlank())b.header("Authorization","Bearer "+token)
@@ -150,7 +158,7 @@ class MainActivity:ComponentActivity(){
     fun speak(text:String){if(text.isNotBlank())tts?.speak(text.take(TextToSpeech.getMaxSpeechInputLength()),TextToSpeech.QUEUE_FLUSH,null,"alex")}
     fun clear(){api.clear();signedIn=false;online=false;threads=emptyList();messages=emptyList();active="";input="";memory="";user="";tts?.stop()}
     fun report(e:Exception){
-        if(e is TimeoutCancellationException){online=false;status="Сервер не ответил за 10 секунд";return}
+        if(e is TimeoutCancellationException){online=false;status="Сервер временно недоступен";return}
         if(e is CancellationException)throw e
         if(e is ApiException && e.authExpired){clear();status="Срок входа истёк. Войдите снова.";return}
         if(e is java.io.IOException || (e is ApiException && e.status in listOf(502,503,504)))online=false
@@ -158,7 +166,7 @@ class MainActivity:ComponentActivity(){
             is java.net.UnknownHostException -> "Сервер не найден. Проверьте интернет."
             is javax.net.ssl.SSLException -> "Ошибка защищённого соединения"
             is java.net.ConnectException -> "Сервер недоступен"
-            is java.io.InterruptedIOException -> "Сервер не ответил за 10 секунд"
+            is java.io.InterruptedIOException -> "Сервер временно недоступен"
             is java.io.IOException -> "Связь потеряна. Повторите подключение."
             else -> e.message?:"Ошибка соединения"
         }
@@ -179,18 +187,19 @@ class MainActivity:ComponentActivity(){
         currentJob=job
         partial=""
         try{
-            val deadline=SystemClock.elapsedRealtime()+180000L
+            val deadline=SystemClock.elapsedRealtime()+660000L
             while(SystemClock.elapsedRealtime()<deadline){
                 val j=try{api.get("/api/jobs/"+job)}catch(e:Exception){
                     if(e is java.io.IOException || (e is ApiException && e.status in listOf(502,503,504))){online=false;throw e}
                     throw e
                 }
+                online=true
                 val elapsed=j.optLong("elapsed_ms",j.optLong("duration_ms"))/1000.0
                 val elapsedText=String.format(Locale.US,"%.1f с",elapsed)
                 when(j.getString("status")){
-                    "done"->{load(id);refresh();status="Ответ готов · "+elapsedText;if(readAloud)speak(messages.lastOrNull{it.role=="assistant"}?.content.orEmpty());return}
-                    "cancelled"->{load(id);refresh();status="Остановлено · "+elapsedText;return}
-                    "interrupted"->{load(id);refresh();status=j.optString("error","Ответ прерван");return}
+                    "done"->{load(id);online=true;status="Ответ готов · "+elapsedText;threads=threads.map{if(it.id==id && it.title=="Новый чат")it.copy(title=messages.firstOrNull{m->m.role=="user"}?.content?.take(45)?:it.title)else it};if(readAloud)speak(messages.lastOrNull{it.role=="assistant"}?.content.orEmpty());return}
+                    "cancelled"->{load(id);online=true;status="Остановлено · "+elapsedText;return}
+                    "interrupted"->{load(id);online=true;status=j.optString("error","Ответ прерван");return}
                     "error"->{load(id);error(j.optString("error","Нейросеть не ответила"))}
                     else->{
                         partial=j.optString("partial")
@@ -199,7 +208,7 @@ class MainActivity:ComponentActivity(){
                         status=if(stopping)"Останавливаю…" else if(j.getString("status")=="queued")"В очереди · "+elapsedText else "ALEX PRO отвечает · "+elapsedText
                     }
                 }
-                delay(500)
+                delay(900)
             }
             status="Ответ ещё готовится на сервере. Нажмите ↻ для проверки."
         } finally {currentJob="";partial="";stopping=false}
@@ -217,7 +226,7 @@ class MainActivity:ComponentActivity(){
     suspend fun newChat(){val d=api.call("/api/chats",JSONObject());refresh();open(d.getString("id"))}
     suspend fun enter(){
         connecting=true;status="Подключение…"
-        val d=try{withTimeout(10000L){
+        val d=try{withTimeout(60000L){
             refresh()
             val id=threads.firstOrNull{it.id==api.lastChat}?.id?:threads.firstOrNull()?.id
                 ?:api.call("/api/chats",JSONObject()).getString("id")
@@ -296,7 +305,7 @@ class MainActivity:ComponentActivity(){
                     item{OutlinedTextField(login,{login=it},label={Text("Логин")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     item{OutlinedTextField(password,{password=it},label={Text("Пароль")},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     if(register)item{OutlinedTextField(invite,{invite=it},label={Text("Код приглашения")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
-                    item{Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&login.isNotBlank()&&password.length>=10,onClick={action{status="Вход…";withTimeout(10000L){api.login(login.trim(),password,invite,register)};password="";invite="";signedIn=true;enter();checkUpdate()}}){Text(if(busy)"Подключаюсь…" else if(register)"Зарегистрироваться" else "Войти")}}
+                    item{Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&login.isNotBlank()&&password.length>=10,onClick={action{status="Вход…";withTimeout(60000L){api.login(login.trim(),password,invite,register)};password="";invite="";signedIn=true;enter();checkUpdate()}}){Text(if(busy)"Подключаюсь…" else if(register)"Зарегистрироваться" else "Войти")}}
                     item{TextButton(enabled=!busy,onClick={register=!register;status=""}){Text(if(register)"Уже есть аккаунт" else "Создать аккаунт")}}
                     item{Text(status,color=muted)}
                 }
@@ -332,7 +341,7 @@ class MainActivity:ComponentActivity(){
                     }
                 }){pad->
                     LazyColumn(state=list,modifier=Modifier.fillMaxSize().padding(pad),contentPadding=PaddingValues(12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                        if(!online||connecting)item{Column(verticalArrangement=Arrangement.spacedBy(12.dp)){Text(if(connecting)"Подключаюсь (до 10 секунд)" else "Нет подключения",style=MaterialTheme.typography.headlineSmall);Text(status,color=muted);if(connecting)OutlinedButton(onClick={detach()}){Text("Отмена")}else Button(enabled=!busy,onClick={action{enter()}}){Text("Повторить подключение")}}};if(online&&messages.isEmpty())item{Text("Чем могу помочь, "+user+"?",style=MaterialTheme.typography.headlineMedium,modifier=Modifier.padding(top=45.dp))}
+                        if(!online||connecting)item{Column(verticalArrangement=Arrangement.spacedBy(12.dp)){Text(if(connecting)"Подключаюсь…" else "Нет подключения",style=MaterialTheme.typography.headlineSmall);Text(status,color=muted);if(connecting)OutlinedButton(onClick={detach()}){Text("Отмена")}else Button(enabled=!busy,onClick={action{enter()}}){Text("Повторить подключение")}}};if(online&&messages.isEmpty())item{Text("Чем могу помочь, "+user+"?",style=MaterialTheme.typography.headlineMedium,modifier=Modifier.padding(top=45.dp))}
                         items(messages){msg->
                             Column(Modifier.fillMaxWidth(),horizontalAlignment=if(msg.role=="user")Alignment.End else Alignment.Start){
                                 Surface(color=if(msg.role=="user")Color(0xFF493B7A) else panel,shape=RoundedCornerShape(18.dp),modifier=Modifier.fillMaxWidth(.92f)){
