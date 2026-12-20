@@ -18,6 +18,8 @@ jobs:
         with:
           gradle-version: '8.9'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
       - name: Fetch pinned llama.cpp
         run: |
           git clone --depth 1 --branch b5046 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
