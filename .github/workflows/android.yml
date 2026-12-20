@@ -17,10 +17,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
       - name: Fetch pinned llama.cpp
         run: |
           git clone --depth 1 --branch b5046 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
-          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
+          mkdir -p android/app/src/main/assets
+          cp android/app/src/main/cpp/llama.cpp/LICENSE android/app/src/main/assets/llama-LICENSE.txt
       - name: Compile Android APK
         working-directory: android
         run: gradle --no-daemon assembleRelease lintRelease
