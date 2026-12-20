@@ -45,31 +45,35 @@ private val accent = Color(0xFFB9A2FF)
 private val muted = Color(0xFFB0AEC5)
 private data class ThreadInfo(val id:String,val title:String)
 private data class Message(val role:String,val content:String)
-private class ApiException(val status:Int,message:String):Exception(message)
+private class ApiException(val status:Int,message:String,val authExpired:Boolean=false):Exception(message)
 private class PublicApi(context:Context) {
     private val prefs=context.getSharedPreferences("alex_public_v2",Context.MODE_PRIVATE)
     private val client=OkHttpClient.Builder().connectTimeout(15,TimeUnit.SECONDS).readTimeout(25,TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).build()
-    var server:String
-        get()=prefs.getString("server","https://alexpro.keendns.netcraze.club")!!
-        private set(value){prefs.edit().putString("server",value).apply()}
+        .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
+    val server:String get()=prefs.getString("server","https://alexpro.keendns.netcraze.club")!!
     var token:String
         get()=prefs.getString("session","")!!
-        private set(value){prefs.edit().putString("session",value).apply()}
-    fun configureServer(raw:String){
-        val url=raw.trim().toHttpUrlOrNull() ?: error("Введите HTTPS-адрес сервера")
-        require(url.isHttps && url.encodedPath=="/" && url.query==null && url.fragment==null && url.username.isEmpty() && url.password.isEmpty()){"Нужен HTTPS-адрес без пути"}
-        val next=url.toString().trimEnd('/')
-        if(next!=server){token="";server=next}
+        private set(value){prefs.edit().putString("session",value).commit()}
+    var lastChat:String
+        get()=prefs.getString("last_chat","")!!
+        set(value){prefs.edit().putString("last_chat",value).apply()}
+    fun clear(){token="";lastChat=""}
+    suspend fun get(path:String, attempts:Int=4):JSONObject{
+        repeat(attempts-1){
+            try{return call(path)}catch(e:Exception){
+                if(e !is java.io.IOException && !(e is ApiException && e.status in listOf(502,503,504)))throw e
+                delay(700L*(it+1))
+            }
+        }
+        return call(path)
     }
-    fun clear(){token=""}
     suspend fun call(path:String,body:JSONObject?=null,auth:Boolean=true):JSONObject=withContext(Dispatchers.IO){
         val b=Request.Builder().url(server+path).header("Accept","application/json")
         if(auth && token.isNotBlank())b.header("Authorization","Bearer "+token)
         if(body!=null)b.post(body.toString().toRequestBody("application/json".toMediaType()))
         client.newCall(b.build()).execute().use{r->
             val result=runCatching{JSONObject(r.body?.string().orEmpty())}.getOrElse{throw ApiException(r.code,"Сервер недоступен: HTTP "+r.code)}
-            if(!r.isSuccessful)throw ApiException(r.code,result.optString("error","Ошибка HTTP "+r.code))
+            if(!r.isSuccessful)throw ApiException(r.code,result.optString("error","Ошибка HTTP "+r.code),auth && r.code==401 && (result.optString("code")=="auth_required" || result.optString("error")=="Войдите в аккаунт."))
             result
         }
     }
@@ -89,12 +93,11 @@ class MainActivity:ComponentActivity(){
     val context=LocalContext.current
     val api=remember{PublicApi(context)}
     val scope=rememberCoroutineScope()
-    var signedIn by remember{mutableStateOf(false)}
+    var signedIn by remember{mutableStateOf(api.token.isNotBlank())}
     var login by remember{mutableStateOf("")}
     var password by remember{mutableStateOf("")}
     var invite by remember{mutableStateOf("")}
     var register by remember{mutableStateOf(false)}
-    var url by remember{mutableStateOf(api.server)}
     var status by remember{mutableStateOf("")}
     var user by remember{mutableStateOf("")}
     var busy by remember{mutableStateOf(false)}
@@ -135,16 +138,16 @@ class MainActivity:ComponentActivity(){
     }
     fun speak(text:String){if(text.isNotBlank())tts?.speak(text.take(TextToSpeech.getMaxSpeechInputLength()),TextToSpeech.QUEUE_FLUSH,null,"alex")}
     fun clear(){api.clear();signedIn=false;threads=emptyList();messages=emptyList();active="";input="";memory="";user="";tts?.stop()}
-    fun report(e:Exception){if(e is CancellationException)throw e;if(e is ApiException && e.status==401 && (signedIn || api.token.isNotBlank()))clear();status=e.message?:"Ошибка соединения"}
+    fun report(e:Exception){if(e is CancellationException)throw e;if(e is ApiException && e.authExpired)clear();status=if(e is java.io.IOException)"Нет соединения. Повторите подключение." else e.message?:"Ошибка соединения"}
     suspend fun refresh(){
-        val d=api.call("/api/state")
+        val d=api.get("/api/state")
         user=d.getString("name");memory=d.optString("memory")
         val a=d.getJSONArray("chats")
         threads=(0 until a.length()).map{val c=a.getJSONObject(it);ThreadInfo(c.getString("id"),c.getString("title"))}
     }
     suspend fun load(id:String):JSONObject{
-        val d=api.call("/api/chats/"+id)
-        active=id
+        val d=api.get("/api/chats/"+id)
+        active=id;api.lastChat=id
         val a=d.getJSONArray("messages")
         messages=(0 until a.length()).map{val m=a.getJSONObject(it);Message(m.getString("role"),m.getString("content"))}
         return d
@@ -154,12 +157,16 @@ class MainActivity:ComponentActivity(){
         partial=""
         try{
             repeat(1200){
-                val j=api.call("/api/jobs/"+job)
+                val j=try{api.get("/api/jobs/"+job)}catch(e:Exception){
+                    if(e is java.io.IOException || (e is ApiException && e.status in listOf(502,503,504))){status="Связь потеряна. Восстанавливаю…";delay(2500);return@repeat}
+                    throw e
+                }
                 val elapsed=j.optLong("elapsed_ms",j.optLong("duration_ms"))/1000.0
                 val elapsedText=String.format(Locale.US,"%.1f с",elapsed)
                 when(j.getString("status")){
                     "done"->{load(id);refresh();status="Ответ готов · "+elapsedText;if(readAloud)speak(messages.lastOrNull{it.role=="assistant"}?.content.orEmpty());return}
                     "cancelled"->{load(id);refresh();status="Остановлено · "+elapsedText;return}
+                    "interrupted"->{load(id);refresh();status=j.optString("error","Ответ прерван");return}
                     "error"->{load(id);error(j.optString("error","Нейросеть не ответила"))}
                     else->{
                         partial=j.optString("partial")
@@ -184,7 +191,7 @@ class MainActivity:ComponentActivity(){
         if(job!=null && job.optString("status") in listOf("queued","running"))waitJob(id,job.getString("id"),false)
     }
     suspend fun newChat(){val d=api.call("/api/chats",JSONObject());refresh();open(d.getString("id"))}
-    suspend fun enter(){refresh();signedIn=true;if(threads.isEmpty())newChat() else open(threads.first().id);status="Подключено"}
+    suspend fun enter(){refresh();signedIn=true;if(threads.isEmpty())newChat() else open(threads.firstOrNull{it.id==api.lastChat}?.id?:threads.first().id);if(status.isBlank())status="Подключено"}
     fun action(block:suspend ()->Unit){
         if(busy)return
         busy=true
@@ -215,8 +222,7 @@ class MainActivity:ComponentActivity(){
         tts?.stop()
         voiceOpen=true;voiceText="";voiceStatus="Слушаю…"
         try{
-            val r=if(Build.VERSION.SDK_INT>=31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
+            val r=SpeechRecognizer.createSpeechRecognizer(context)
             recognizer=r
             r.setRecognitionListener(object:RecognitionListener{
                 override fun onReadyForSpeech(params:Bundle?){if(recognizer===r)voiceStatus="Говори, я слушаю"}
@@ -239,7 +245,7 @@ class MainActivity:ComponentActivity(){
     }
     val micPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){granted->if(granted)startVoice()else status="Разрешите доступ к микрофону"}
     DisposableEffect(Unit){onDispose{recognizer?.cancel();recognizer?.destroy()}}
-    LaunchedEffect(messages.size,partial){if(messages.isNotEmpty()||partial.isNotBlank())list.scrollToItem((messages.size-1+if(partial.isNotBlank())1 else 0).coerceAtLeast(0))}
+    LaunchedEffect(messages.size,partial){if(active.isNotBlank()&&(messages.isNotEmpty()||partial.isNotBlank()))list.scrollToItem((messages.size-1+if(partial.isNotBlank())1 else 0).coerceAtLeast(0))}
     MaterialTheme(colorScheme=darkColorScheme(primary=accent,background=bg,surface=panel)){
         if(!signedIn){
             Scaffold(containerColor=bg,topBar={TopAppBar(title={Text("ALEX PRO",fontWeight=FontWeight.Bold)},actions={TextButton(onClick={checkUpdate(true)}){Text("Обновления")}},colors=TopAppBarDefaults.topAppBarColors(containerColor=bg))}){pad->
@@ -249,9 +255,8 @@ class MainActivity:ComponentActivity(){
                     item{OutlinedTextField(login,{login=it},label={Text("Логин")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     item{OutlinedTextField(password,{password=it},label={Text("Пароль")},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     if(register)item{OutlinedTextField(invite,{invite=it},label={Text("Код приглашения")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
-                    item{Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&login.isNotBlank()&&password.length>=10,onClick={action{api.configureServer(url);api.login(login.trim(),password,invite,register);password="";invite="";enter();checkUpdate()}}){Text(if(busy)"Подключаюсь…" else if(register)"Зарегистрироваться" else "Войти")}}
+                    item{Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&login.isNotBlank()&&password.length>=10,onClick={action{api.login(login.trim(),password,invite,register);password="";invite="";signedIn=true;enter();checkUpdate()}}){Text(if(busy)"Подключаюсь…" else if(register)"Зарегистрироваться" else "Войти")}}
                     item{TextButton(enabled=!busy,onClick={register=!register;status=""}){Text(if(register)"Уже есть аккаунт" else "Создать аккаунт")}}
-                    item{OutlinedTextField(url,{url=it},label={Text("HTTPS-адрес сервера")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     item{Text(status,color=muted)}
                 }
             }
@@ -269,13 +274,13 @@ class MainActivity:ComponentActivity(){
                 Scaffold(containerColor=bg,topBar={
                     TopAppBar(title={Column{Text("ALEX PRO",fontWeight=FontWeight.Bold);Text(status,style=MaterialTheme.typography.labelSmall,color=muted,maxLines=1)}},
                         navigationIcon={TextButton(onClick={scope.launch{drawer.open()}}){Text("☰")}},
-                        actions={TextButton(enabled=!busy,onClick={action{refresh();if(active.isNotBlank())open(active)}}){Text("↻")}},
+                        actions={TextButton(enabled=!busy,onClick={action{if(active.isBlank())enter()else{refresh();open(active)}}}){Text("↻")}},
                         colors=TopAppBarDefaults.topAppBarColors(containerColor=bg))
                 },bottomBar={
                     Column(Modifier.imePadding().padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
                         Row(verticalAlignment=Alignment.CenterVertically){
                             OutlinedTextField(input,{input=it.take(6000)},modifier=Modifier.weight(1f),placeholder={Text("Спроси ALEX PRO…")},maxLines=4,enabled=!busy)
-                            Spacer(Modifier.width(6.dp));if(currentJob.isNotBlank())Button(enabled=!stopping,onClick={stop()}){Text("Стоп")}else Button(enabled=!busy&&input.isNotBlank(),onClick={send(input)}){Text("→")}
+                            Spacer(Modifier.width(6.dp));if(currentJob.isNotBlank())Button(enabled=!stopping,onClick={stop()}){Text("Стоп")}else Button(enabled=!busy&&active.isNotBlank()&&input.isNotBlank(),onClick={send(input)}){Text("→")}
                         }
                         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
                             OutlinedButton(enabled=!busy,onClick={if(ContextCompat.checkSelfPermission(context,Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)startVoice()else micPermission.launch(Manifest.permission.RECORD_AUDIO)}){Text("🎙 Голос")}
@@ -286,7 +291,7 @@ class MainActivity:ComponentActivity(){
                     }
                 }){pad->
                     LazyColumn(state=list,modifier=Modifier.fillMaxSize().padding(pad),contentPadding=PaddingValues(12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                        if(messages.isEmpty())item{Text("Чем могу помочь, "+user+"?",style=MaterialTheme.typography.headlineMedium,modifier=Modifier.padding(top=45.dp))}
+                        if(active.isBlank())item{Column(verticalArrangement=Arrangement.spacedBy(12.dp)){Text(if(busy)"Восстанавливаю вход…" else "Подключение к ALEX PRO",style=MaterialTheme.typography.headlineMedium);Text(status,color=muted);Button(enabled=!busy,onClick={action{enter()}}){Text("Повторить подключение")}}}else if(messages.isEmpty())item{Text("Чем могу помочь, "+user+"?",style=MaterialTheme.typography.headlineMedium,modifier=Modifier.padding(top=45.dp))}
                         items(messages){msg->
                             Column(Modifier.fillMaxWidth(),horizontalAlignment=if(msg.role=="user")Alignment.End else Alignment.Start){
                                 Surface(color=if(msg.role=="user")Color(0xFF493B7A) else panel,shape=RoundedCornerShape(18.dp),modifier=Modifier.fillMaxWidth(.92f)){
