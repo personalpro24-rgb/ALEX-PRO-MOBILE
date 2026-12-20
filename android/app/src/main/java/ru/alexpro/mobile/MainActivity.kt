@@ -50,7 +50,7 @@ private class PublicApi(context:Context) {
     var token:String
         get()=prefs.getString("session","")!!
         private set(value){prefs.edit().putString("session",value).apply()}
-    fun setServer(raw:String){
+    fun configureServer(raw:String){
         val url=raw.trim().toHttpUrlOrNull() ?: error("Введите HTTPS-адрес сервера")
         require(url.isHttps && url.encodedPath=="/" && url.query==null && url.fragment==null && url.username.isEmpty() && url.password.isEmpty()){"Нужен HTTPS-адрес без пути"}
         val next=url.toString().trimEnd('/')
@@ -125,7 +125,7 @@ class MainActivity:ComponentActivity(){
     }
     fun speak(text:String){if(text.isNotBlank())tts?.speak(text.take(TextToSpeech.getMaxSpeechInputLength()),TextToSpeech.QUEUE_FLUSH,null,"alex")}
     fun clear(){api.clear();signedIn=false;threads=emptyList();messages=emptyList();active="";input="";memory="";user="";tts?.stop()}
-    fun report(e:Exception){if(e is CancellationException)throw e;if(e is ApiException && e.status==401 && signedIn)clear();status=e.message?:"Ошибка соединения"}
+    fun report(e:Exception){if(e is CancellationException)throw e;if(e is ApiException && e.status==401 && (signedIn || api.token.isNotBlank()))clear();status=e.message?:"Ошибка соединения"}
     suspend fun refresh(){
         val d=api.call("/api/state")
         user=d.getString("name");memory=d.optString("memory")
@@ -190,7 +190,7 @@ class MainActivity:ComponentActivity(){
                     item{OutlinedTextField(login,{login=it},label={Text("Логин")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     item{OutlinedTextField(password,{password=it},label={Text("Пароль")},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     if(register)item{OutlinedTextField(invite,{invite=it},label={Text("Код приглашения")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
-                    item{Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&login.isNotBlank()&&password.length>=10,onClick={action{api.setServer(url);api.login(login.trim(),password,invite,register);password="";invite="";enter()}}){Text(if(busy)"Подключаюсь…" else if(register)"Зарегистрироваться" else "Войти")}}
+                    item{Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&login.isNotBlank()&&password.length>=10,onClick={action{api.configureServer(url);api.login(login.trim(),password,invite,register);password="";invite="";enter()}}){Text(if(busy)"Подключаюсь…" else if(register)"Зарегистрироваться" else "Войти")}}
                     item{TextButton(enabled=!busy,onClick={register=!register;status=""}){Text(if(register)"Уже есть аккаунт" else "Создать аккаунт")}}
                     item{OutlinedTextField(url,{url=it},label={Text("HTTPS-адрес сервера")},singleLine=true,modifier=Modifier.fillMaxWidth(),enabled=!busy)}
                     item{Text(status,color=muted)}
