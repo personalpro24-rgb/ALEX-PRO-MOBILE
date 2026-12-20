@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build ALEX PRO Mobile 1.0
 on:
   workflow_dispatch:
   push:
@@ -15,11 +15,15 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Extract Mobile 1.0
+        run: unzip -q ALEX-PRO-MOBILE-1.0-SOURCE.zip -d mobile-source
       - name: Build APK
-        working-directory: android
+        working-directory: mobile-source/android
         run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
+          name: ALEX-PRO-Mobile-1.0
+          path: mobile-source/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
