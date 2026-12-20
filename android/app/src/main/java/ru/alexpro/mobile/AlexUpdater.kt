@@ -21,7 +21,7 @@ data class MobileUpdate(val code: Long, val version: String, val url: String, va
 class AlexUpdater(private val context: Context) {
     private val repo = "personalpro24-rgb/ALEX-PRO-MOBILE"
     private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS).followSslRedirects(false).build()
+        .readTimeout(45, TimeUnit.SECONDS).followSslRedirects(false).followRedirects(false).build()
     private val maxSize = 200L * 1024 * 1024
 
     @Suppress("DEPRECATION")
@@ -40,30 +40,21 @@ class AlexUpdater(private val context: Context) {
 
     private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 
-    suspend fun check(): MobileUpdate? = withContext(Dispatchers.IO) {
+    suspend fun check(server: String): MobileUpdate? = withContext(Dispatchers.IO) {
         val current = version(context.packageManager.getPackageInfo(context.packageName, 0))
-        val request = Request.Builder().url("https://api.github.com/repos/$repo/releases/latest")
-            .header("Accept", "application/vnd.github+json").build()
-        client.newCall(request).execute().use { r ->
-            if (r.code == 404) error("Публичная сборка ещё не опубликована.")
-            if (!r.isSuccessful) error("GitHub HTTP ${r.code}")
-            val release = JSONObject(r.body?.string() ?: error("Пустой ответ"))
-            if (release.optBoolean("draft") || release.optBoolean("prerelease")) return@withContext null
-            val assets = release.optJSONArray("assets") ?: return@withContext null
-            val versions = (0 until assets.length()).mapNotNull { i ->
-                val asset = assets.getJSONObject(i)
-                val name = asset.optString("name")
-                val code = Regex("""ALEX-PRO-Mobile-(\d+)\.apk""").matchEntire(name)?.groupValues?.get(1)?.toLongOrNull() ?: return@mapNotNull null
-                val url = Uri.parse(asset.optString("browser_download_url"))
-                val size = asset.optLong("size")
-                if (url.scheme != "https" || url.host != "github.com" ||
-                    !url.path.orEmpty().startsWith("/$repo/releases/download/") ||
-                    url.lastPathSegment != name || size !in 1..maxSize) return@mapNotNull null
-                MobileUpdate(code, release.optString("tag_name").removePrefix("v"), url.toString(), size,
-                    asset.optString("digest").takeIf { it.matches(Regex("sha256:[0-9a-fA-F]{64}")) }?.substringAfter(":"))
-            }
-            if (versions.isEmpty()) error("В релизе нет подходящего APK.")
-            versions.filter { it.code > current }.maxByOrNull { it.code }
+        val root = Uri.parse(server)
+        require(root.scheme == "https" && !root.host.isNullOrBlank()) { "Нужен HTTPS-адрес сервера" }
+        val request = Request.Builder().url(server.trimEnd('/') + "/mobile/version.json").build()
+        client.newBuilder().followRedirects(false).build().newCall(request).execute().use { r ->
+            if (!r.isSuccessful) error("Сервер обновлений недоступен: HTTP "+r.code)
+            val manifest = JSONObject(r.body?.string() ?: error("Пустой ответ"))
+            val code=manifest.getLong("code")
+            val name=manifest.getString("version")
+            val size=manifest.getLong("size")
+            val digest=manifest.getString("sha256")
+            require(code in 1..999999999 && size in 1..maxSize && digest.matches(Regex("[a-fA-F0-9]{64}"))) { "Неверные данные обновления" }
+            if(code<=current) return@withContext null
+            MobileUpdate(code,name,server.trimEnd('/')+"/mobile/ALEX-PRO-Mobile-"+code+".apk",size,digest)
         }
     }
 
