@@ -2,7 +2,7 @@ name: Build ALEX PRO Mobile
 on:
   workflow_dispatch:
   push:
-    branches: [android-public-1.4]
+    branches: [android-public-1.5]
 permissions:
   contents: read
 jobs:
@@ -23,13 +23,13 @@ jobs:
       - name: Upload test APK
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-1.4-test
+          name: ALEX-PRO-Mobile-1.5-test
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
       - name: Upload unsigned release for local signing
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-1.4-unsigned
+          name: ALEX-PRO-Mobile-1.5-unsigned
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 7
       - name: Sign release with persistent private key
@@ -49,11 +49,11 @@ jobs:
           TOOLS="$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -1)"
           "$(dirname "$TOOLS")/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/alex-aligned.apk"
           mkdir -p release
-          "$TOOLS" sign --ks "$RUNNER_TEMP/alex-signing.p12" --ks-key-alias alex-mobile --ks-pass env:ALEX_SIGNING_PASSWORD --key-pass env:ALEX_SIGNING_PASSWORD --out release/ALEX-PRO-Mobile-6.apk "$RUNNER_TEMP/alex-aligned.apk"
-          "$TOOLS" verify --verbose --print-certs release/ALEX-PRO-Mobile-6.apk
+          "$TOOLS" sign --ks "$RUNNER_TEMP/alex-signing.p12" --ks-key-alias alex-mobile --ks-pass env:ALEX_SIGNING_PASSWORD --key-pass env:ALEX_SIGNING_PASSWORD --out release/ALEX-PRO-Mobile-7.apk "$RUNNER_TEMP/alex-aligned.apk"
+          "$TOOLS" verify --verbose --print-certs release/ALEX-PRO-Mobile-7.apk
       - name: Upload signed release
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-1.4-release
+          name: ALEX-PRO-Mobile-1.5-release
           path: android/release/*.apk
           if-no-files-found: ignore
