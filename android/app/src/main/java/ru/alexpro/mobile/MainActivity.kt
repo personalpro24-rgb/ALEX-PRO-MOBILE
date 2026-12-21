@@ -228,11 +228,7 @@ private fun speechChunks(raw:String):List<String>{
     var voiceResult by remember{mutableStateOf("")}
     var recognizer by remember{mutableStateOf<SpeechRecognizer?>(null)}
     val neural=remember{NeuralSpeech(context)}
-    val fastSpeech=remember{FastRussianSpeech(context)}
-    var fastVoice by remember{mutableStateOf(voicePrefs.getBoolean("fast_voice",true))}
-    var fastAvailable by remember{mutableStateOf(false)}
-    LaunchedEffect(fastVoice,tab){if(fastVoice&&(tab==1||tab==0))fastAvailable=fastSpeech.prepare()}
-    var selectedVoice by remember{mutableStateOf(NeuralVoice.entries.firstOrNull{it.id==voicePrefs.getString("supertonic_voice","m1")}?:NeuralVoice.M1)}
+    var selectedVoice by remember{mutableStateOf(NeuralVoice.fromId(voicePrefs.getString("supertonic_voice","m1")))}
     var showVoices by remember{mutableStateOf(false)}
     var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("neural_rate",1f).coerceIn(.75f,1.15f))}
     var speechMessage by remember{mutableStateOf("")}
@@ -246,9 +242,9 @@ private fun speechChunks(raw:String):List<String>{
     fun persist(){store.save(chats)}
     fun newChat(){suggestions=promptIdeas.shuffled().take(4);val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
-    fun stopSpeech(){speechEpoch++;voiceJob?.cancel();voiceJob=null;fastSpeech.stop();speaking=false;voiceBusy=false;playingText=null}
+    fun stopSpeech(){speechEpoch++;voiceJob?.cancel();voiceJob=null;speaking=false;voiceBusy=false;playingText=null}
     fun chooseVoice(v:NeuralVoice){
-        stopSpeech();selectedVoice=v;fastVoice=false;voicePrefs.edit().putString("supertonic_voice",v.id).putBoolean("fast_voice",false).apply();speechMessage=""
+        stopSpeech();selectedVoice=v;voicePrefs.edit().putString("supertonic_voice",v.id).remove("fast_voice").apply();speechMessage=""
     }
     fun speak(text:String){
         if(text.isBlank())return
@@ -260,10 +256,7 @@ private fun speechChunks(raw:String):List<String>{
         val epoch=speechEpoch
         voiceJob=scope.launch{
             try{
-                if(fastVoice&&fastSpeech.prepare()){
-                    val q=Channel<String>(Channel.UNLIMITED);chunks.forEach{q.trySend(it)};q.close()
-                    fastSpeech.speak(q,speechRate){if(speechEpoch==epoch){speaking=true;speechMessage="Говорю…"}}
-                }else neural.speak(chosen,chunks,speechRate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
+                neural.speak(chosen,chunks,speechRate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p.startsWith("Говорю")}}}
                 installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet()
                 speechMessage=""
             }catch(e:CancellationException){throw e}
@@ -272,9 +265,9 @@ private fun speechChunks(raw:String):List<String>{
         }
     }
     fun previewVoice(v:NeuralVoice){
-        stopSpeech();voiceBusy=true;speaking=true;speechMessage="Прослушивание…"
+        stopSpeech();voiceBusy=true;speaking=true;speechMessage="Прослушивание: ${v.title}…"
         voiceJob=scope.launch{
-            try{neural.preview(v);speechMessage=""}
+            try{if(neural.ready(v))neural.speak(v,listOf("Привет! Я Алекс. Про! Чем могу вам помочь?"),speechRate){}else neural.preview(v);speechMessage=""}
             catch(e:CancellationException){throw e}
             catch(e:Throwable){speechMessage="Не удалось воспроизвести образец"}
             finally{if(voiceJob==coroutineContext[Job]){voiceBusy=false;speaking=false;playingText=null}}
@@ -292,7 +285,7 @@ private fun speechChunks(raw:String):List<String>{
         }
     }
     DisposableEffect(Unit){
-        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel();fastSpeech.close();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
+        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
     }
     fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
         try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
@@ -321,8 +314,7 @@ private fun speechChunks(raw:String):List<String>{
             voiceBusy=true;speechMessage="Подготовка речи…"
             voiceJob=scope.launch{
                 try{
-                    if(fastVoice&&fastSpeech.prepare())fastSpeech.speak(stream,rate){if(speechEpoch==epoch){speaking=true;speechMessage="Говорю…"}}
-                    else neural.speakStream(chosen,stream,rate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
+                    neural.speakStream(chosen,stream,rate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p.startsWith("Говорю")}}}
                     installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet()
                     if(speechEpoch==epoch)speechMessage=""
                 }catch(e:CancellationException){throw e}
@@ -346,7 +338,7 @@ private fun speechChunks(raw:String):List<String>{
                 }
             }
             try{withContext(Dispatchers.IO){
-                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(mode=="Умно")96 else 64 else when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud&&!fastVoice)3 else 4),object:OfflineEngine.Output{
+                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(mode=="Умно")96 else 64 else when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud)3 else 4),object:OfflineEngine.Output{
                     override fun onText(bytes:ByteArray){
                         output=bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD')
                         flush(false)
@@ -505,7 +497,7 @@ private fun speechChunks(raw:String):List<String>{
                             item{Text("Настройки",fontSize=25.sp,fontWeight=FontWeight.Bold)}
                             item{Row(verticalAlignment=Alignment.CenterVertically){Text("Озвучивать голосовые ответы",Modifier.weight(1f));Switch(voiceAuto,{voiceAuto=it;voicePrefs.edit().putBoolean("auto",it).apply()})}}
                             item{
-                                Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Быстрая озвучка",fontWeight=FontWeight.SemiBold);Text(if(fastVoice&&fastAvailable)"Русский голос телефона" else if(fastVoice)"Если русского голоса нет, используется нейроголос" else "Выбранный нейроголос ALEX PRO",color=sub,fontSize=12.sp)};Switch(checked=fastVoice,onCheckedChange={stopSpeech();fastVoice=it;voicePrefs.edit().putBoolean("fast_voice",it).apply();if(it)scope.launch{fastAvailable=fastSpeech.prepare()}},enabled=!generating&&!listen)}
+                                Text("Озвучивание всегда использует выбранный голос ALEX PRO.",color=sub,fontSize=12.sp)
                                 Text("Голос ALEX PRO",fontWeight=FontWeight.SemiBold)
                                 OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating&&!voiceBusy){Text(selectedVoice.title+"  ▾")}
                                 if(selectedVoice !in installedVoices)Text("Общий речевой движок: около 145 МБ один раз. Используется только выбранный голос.",color=sub,fontSize=13.sp)
@@ -538,12 +530,12 @@ private fun speechChunks(raw:String):List<String>{
         if(updateDialog)AlertDialog(onDismissRequest={updateDialog=false},title={Text(if(updateFile!=null)"Доступно обновление" else "Обновления")},text={Text(if(updateFile!=null)"ALEX PRO "+availableUpdate?.version+"\n"+updateText else updateText)},confirmButton={TextButton(onClick={if(updateFile!=null)installUpdate() else updateDialog=false}){Text(if(updateFile!=null)"Установить" else "OK")}},dismissButton={if(updateFile!=null)TextButton(onClick={updateDialog=false}){Text("Позже")}})
         if(showVoices)AlertDialog(onDismissRequest={stopSpeech();showVoices=false},title={Text("Выбор голоса")},text={
             LazyColumn(Modifier.heightIn(max=420.dp)){
-                item{Text("Образцы доступны без загрузки речевого движка.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
+                item{Text("До загрузки движка воспроизводится образец. После загрузки — тот же голос, что и в ответах.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
                 items(NeuralVoice.entries.toList()){v->
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                         RadioButton(selected=v==selectedVoice,onClick={chooseVoice(v)})
                         Text(v.title,modifier=Modifier.weight(1f),fontSize=14.sp)
-                        TextButton(onClick={previewVoice(v)}){Text("▶",fontSize=18.sp)}
+                        TextButton(onClick={chooseVoice(v);previewVoice(v)}){Text("▶",fontSize=18.sp)}
                     }
                 }
             }
