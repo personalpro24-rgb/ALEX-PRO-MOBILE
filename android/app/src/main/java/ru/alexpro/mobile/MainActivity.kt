@@ -46,6 +46,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.*
@@ -214,7 +218,38 @@ private fun speechChunks(raw:String):List<String>{
     var loadingJob by remember{mutableStateOf<Job?>(null)}
     var partial by remember{mutableStateOf("")}
     var input by remember{mutableStateOf("")}
-    var mode by remember{mutableStateOf("Авто")}
+    val cloudPrefs=remember{context.getSharedPreferences("alex_cloud",Context.MODE_PRIVATE)}
+    val keyStore=remember{GroqKeyStore(context)}
+    val groq=remember{GroqEngine()}
+    var hasKey by remember{mutableStateOf(keyStore.read()!=null)}
+    var keyInput by remember{mutableStateOf("")}
+    var connection by remember{mutableStateOf("")}
+    var checking by remember{mutableStateOf(false)}
+    var provider by remember{mutableStateOf(cloudPrefs.getString("provider","Авто") ?: "Авто")}
+    var selectedModel by remember{mutableStateOf(cloudPrefs.getString("model","") ?: "")}
+    var models by remember{mutableStateOf(emptyList<String>())}
+    var showModels by remember{mutableStateOf(false)}
+    var mode by remember{mutableStateOf(cloudPrefs.getString("speed","Авто") ?: "Авто")}
+    val stopped=remember{AtomicBoolean(false)}
+    val canAnswer=when(provider){"Groq"->hasKey;"Локально"->ready;else->ready||hasKey}
+    fun chooseProvider(value:String){provider=value;cloudPrefs.edit().putString("provider",value).apply()}
+    fun chooseMode(value:String){mode=value;cloudPrefs.edit().putString("speed",value).apply()}
+    fun checkCloud(){
+        if(checking || generating)return
+        val key=keyStore.read() ?: run{connection="Сначала сохраните API-ключ";return}
+        checking=true;connection="Проверяю Groq…"
+        scope.launch{
+            try{
+                models=withContext(Dispatchers.IO){groq.models(key)}
+                if(selectedModel.isNotBlank()&&selectedModel !in models){selectedModel="";cloudPrefs.edit().remove("model").apply()}
+                connection="Подключено · моделей: ${models.size}"
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){connection=if(e is java.io.IOException)"Нет соединения с Groq" else e.message ?: "Ошибка Groq"}
+            finally{checking=false}
+        }
+    }
+    fun stopGeneration(){stopped.set(true);groq.stop();runCatching{OfflineEngine.nativeStop()}}
+
     val voicePrefs=remember{context.getSharedPreferences("alex_voice",Context.MODE_PRIVATE)}
     var voiceAuto by remember{mutableStateOf(voicePrefs.getBoolean("auto",true))}
     var listen by remember{mutableStateOf(false)}
@@ -285,7 +320,7 @@ private fun speechChunks(raw:String):List<String>{
         }
     }
     DisposableEffect(Unit){
-        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
+        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)stopGeneration();download.cancel();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
     }
     fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
         try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
@@ -293,14 +328,21 @@ private fun speechChunks(raw:String):List<String>{
         catch(e:Exception){status=e.message?:"Ошибка загрузки"}
         finally{downloading=false}
     }}
-    LaunchedEffect(Unit){if(!ready)startDownload()}
+    LaunchedEffect(provider){if(provider=="Локально"&&!ready)startDownload()}
     LaunchedEffect(ready){if(ready)withContext(Dispatchers.IO){runCatching{OfflineEngine.nativeWarm(download.model.absolutePath)}}}
     fun send(raw:String,aloud:Boolean=false,fromVoice:Boolean=false){
-        val q=raw.trim();if(q.isEmpty()||!ready||generating)return
+        val q=raw.trim();if(q.isEmpty()||generating||checking)return
+        if(!canAnswer){status="Добавьте ключ Groq в настройках или скачайте локальную модель";return}
+        if(provider=="Groq"&&!hasKey){status="Добавьте ключ Groq в настройках";return}
         stopSpeech();speechMessage=""
         if(chatId.isEmpty()||chats.none{it.id==chatId})newChat()
-        val id=chatId;val old=chats.first{it.id==id}.entries.takeLast(if(fromVoice)2 else if(mode=="Умно")8 else 4)
-        append(id,Entry("user",q));input="";partial="";generating=true;status="ALEX PRO думает…"
+        val id=chatId;val history=chats.first{it.id==id}.entries
+        val old=history.takeLast(if(fromVoice)2 else if(mode=="Умно")8 else 4)
+        val route=provider;val requestedModel=selectedModel;val speed=mode
+        val key=if(route!="Локально")keyStore.read()else null
+        val localReady=ready
+        stopped.set(false)
+        append(id,Entry("user",q));input="";partial="";generating=true;status=if(key!=null)"Groq · думаю…" else "Локальная модель · думаю…"
         val prompt=buildString{
             append("<|im_start|>system\nТы ALEX PRO. Отвечай по-русски, точно и без повторов. "+(if(fromVoice)"Ответь сразу, максимум 2 коротких предложения, без списков. " else "Не добавляй лишние пункты. Заканчивай ответ полной фразой. ")+"<|im_end|>\n")
             old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(if(fromVoice)120 else 400).replace("<|","‹|")+"<|im_end|>\n")}
@@ -337,22 +379,57 @@ private fun speechChunks(raw:String):List<String>{
                     speechChunks(rest.take(boundary)).forEach{stream.trySend(it)}
                 }
             }
-            try{withContext(Dispatchers.IO){
-                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(mode=="Умно")96 else 64 else when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud)3 else 4),object:OfflineEngine.Output{
-                    override fun onText(bytes:ByteArray){
-                        output=bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD')
-                        flush(false)
-                        val snapshot=output;scope.launch{if(generating)partial=snapshot}
+            fun publish(text:String){
+                if(stopped.get())return
+                output=text
+                flush(false)
+                val snapshot=output;scope.launch{if(generating&&!stopped.get()&&chatId==id)partial=snapshot}
+            }
+            try{
+                var cloudDone=false
+                if(key!=null && route!="Локально"){
+                    try{
+                        val available=models.ifEmpty { withContext(Dispatchers.IO){groq.models(key)} }
+                        models=available
+                        if(stopped.get())return@launch
+                        val chosenModel=GroqEngine.choose(available,requestedModel,fromVoice||speed=="Быстро")
+                        status="Groq · $chosenModel"
+                        val messages=JSONArray().put(JSONObject().put("role","system").put("content",
+                            "Ты ALEX PRO, полезный ассистент. Отвечай на русском языке, точно и без выдумок. Если не уверен, скажи об этом. "+if(fromVoice)"Ответь кратко, естественно для устного разговора." else "Используй понятное оформление и отвечай по существу."))
+                        history.takeLast(24).forEach{messages.put(JSONObject().put("role",it.role).put("content",it.text.take(3000)))}
+                        messages.put(JSONObject().put("role","user").put("content",q))
+                        withContext(Dispatchers.IO){
+                            val buffer=StringBuilder()
+                            groq.stream(key,chosenModel,messages,if(fromVoice)256 else if(speed=="Быстро")1024 else 2048,{stopped.get()}){delta->
+                                buffer.append(delta);publish(buffer.toString())
+                            }
+                        }
+                        if(!stopped.get()&&output.isBlank())error("Groq вернул пустой ответ")
+                        cloudDone=true
+                    }catch(e:CancellationException){throw e}
+                    catch(e:Exception){
+                        if(stopped.get())cloudDone=true
+                        else if(route=="Авто"&&localReady&&output.isBlank()){models=emptyList();status="Groq недоступен · локальная модель"}
+                        else {models=emptyList();throw e}
                     }
-                })
-            }}catch(e:CancellationException){throw e}catch(e:Throwable){failed=true;status="Не удалось подготовить ответ. Попробуйте снова."}
+                }
+                if(!cloudDone&&!stopped.get()){
+                    check(localReady){"Локальная модель не загружена. Откройте настройки."}
+                    withContext(Dispatchers.IO){
+                        OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(speed=="Умно")96 else 64 else when(speed){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud)3 else 4),object:OfflineEngine.Output{
+                            override fun onText(bytes:ByteArray){publish(bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD'))}
+                        })
+                    }
+                }
+            }catch(e:CancellationException){throw e}
+            catch(e:Throwable){if(!stopped.get()){failed=true;status=if(e is java.io.IOException)"Нет соединения с Groq" else e.message ?: "Не удалось подготовить ответ"}}
             finally{
-                if(!failed){if(stream==null)output=AnswerFormatting.finish(output);flush(true)}
+                if(!failed&&!stopped.get()){if(stream==null)output=AnswerFormatting.finish(output);flush(true)}
                 stream?.close()
                 val completed=AnswerFormatting.finish(output)
                 if(completed.isNotBlank())append(id,Entry("assistant",completed))
                 partial="";generating=false
-                if(!failed)status=if(output.isBlank())"Генерация остановлена" else ""
+                if(!failed)status=if(stopped.get()||output.isBlank())"Генерация остановлена" else ""
                 else conversation=false
             }
         }
@@ -360,7 +437,7 @@ private fun speechChunks(raw:String):List<String>{
     fun stopVoice(){val old=recognizer;recognizer=null;listen=false;speechEnded=false;old?.cancel();old?.destroy()}
     fun startVoice(){
         val intoInput=dictate
-        if(!ready||generating||listen||voiceBusy||!activeScreen)return
+        if((!canAnswer&&!dictate)||generating||listen||voiceBusy||!activeScreen)return
         speechMessage="";voiceResult="";speechEnded=false
         try{
             val onDevice=Build.VERSION.SDK_INT>=31&&SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
@@ -387,7 +464,7 @@ private fun speechChunks(raw:String):List<String>{
         }catch(e:Exception){stopVoice();conversation=false;status="Микрофон недоступен"}
     }
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){if(it)startVoice()else{conversation=false;status="Разрешите микрофон"}}
-    fun endConversation(){conversation=false;stopVoice();if(generating)OfflineEngine.nativeStop();stopSpeech();speechMessage="";status="Разговор остановлен"}
+    fun endConversation(){conversation=false;stopVoice();if(generating)stopGeneration();stopSpeech();speechMessage="";status="Разговор остановлен"}
     fun mic(intoInput:Boolean=false){
         if(!intoInput&&conversation){endConversation();return}
         if(listen){if(intoInput&&dictate)recognizer?.stopListening() else stopVoice();return}
@@ -405,7 +482,7 @@ private fun speechChunks(raw:String):List<String>{
     val lifecycle=(context as? ComponentActivity)?.lifecycle
     DisposableEffect(lifecycle){
         val observer=LifecycleEventObserver{_,event->
-            if(event==Lifecycle.Event.ON_STOP){activeScreen=false;conversation=false;stopVoice();stopSpeech()}
+            if(event==Lifecycle.Event.ON_STOP){activeScreen=false;if(conversation&&generating)stopGeneration();conversation=false;stopVoice();stopSpeech()}
             else if(event==Lifecycle.Event.ON_START)activeScreen=true
         }
         lifecycle?.addObserver(observer)
@@ -425,7 +502,7 @@ private fun speechChunks(raw:String):List<String>{
                 TopAppBar(title={Brand()},navigationIcon={TextButton(onClick={scope.launch{drawer.open()}}){Text("☰",fontSize=22.sp)}},colors=TopAppBarDefaults.topAppBarColors(containerColor=space))
             },bottomBar={
                 Column(Modifier.navigationBarsPadding().imePadding()){
-                    if(tab==0&&ready){
+                    if(tab==0){
                         if(entries.isEmpty()&&!generating&&input.isBlank()){
                             Row(Modifier.fillMaxWidth().padding(start=14.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically){
                                 Text("Попробуйте спросить",color=sub,fontSize=13.sp,modifier=Modifier.weight(1f))
@@ -440,7 +517,7 @@ private fun speechChunks(raw:String):List<String>{
                         Row(Modifier.padding(horizontal=12.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically){
                             OutlinedTextField(input,{input=it.take(1800)},modifier=Modifier.weight(1f),placeholder={Text("Спроси ALEX PRO…")},maxLines=4,enabled=!generating,shape=RoundedCornerShape(24.dp),trailingIcon={IconButton(onClick={mic(true)},enabled=!generating&&(!listen||dictate)){Text(if(listen&&dictate)"■" else "🎙",fontSize=21.sp)}})
                             Spacer(Modifier.width(8.dp))
-                            FilledIconButton(onClick={if(generating)OfflineEngine.nativeStop()else send(input)},enabled=generating||(ready&&!listen&&input.isNotBlank())){Text(if(generating)"■" else "➤",fontSize=19.sp)}
+                            FilledIconButton(onClick={if(generating){stopGeneration();stopSpeech()}else send(input)},enabled=generating||(canAnswer&&!checking&&!listen&&input.isNotBlank())){Text(if(generating)"■" else "➤",fontSize=19.sp)}
                         }
                     }
                     NavigationBar(containerColor=Color(0xFF090D1C)){
@@ -449,10 +526,10 @@ private fun speechChunks(raw:String):List<String>{
                 }
             }){pad->
                 Column(Modifier.fillMaxSize().padding(pad).background(Brush.verticalGradient(listOf(space,Color(0xFF0B1028),space)))){
-                    if(!ready){
+                    if(!ready&&provider=="Локально"&&tab!=2){
                         Column(Modifier.fillMaxWidth().padding(20.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Orb(downloading,Modifier.fillMaxWidth().height(220.dp))
-                            Text("ALEX PRO ONLINE",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
+                            Text("ALEX PRO OFFLINE",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
                             Spacer(Modifier.height(18.dp))
                             if(downloading){
                                 Text("Первый запуск",fontWeight=FontWeight.SemiBold)
@@ -477,7 +554,7 @@ private fun speechChunks(raw:String):List<String>{
                             if(conversation)Text("Разговор включён · микрофон возобновится после ответа",color=sub,fontSize=12.sp,textAlign=TextAlign.Center)
                             Row(Modifier.fillMaxWidth().padding(vertical=12.dp),horizontalArrangement=Arrangement.SpaceEvenly,verticalAlignment=Alignment.CenterVertically){
                                 FilledTonalIconButton(onClick={tab=0},modifier=Modifier.size(48.dp)){Text("⌨",fontSize=22.sp)}
-                                Button(onClick={if(conversation)endConversation()else if(generating)OfflineEngine.nativeStop()else mic()},modifier=Modifier.size(76.dp),shape=CircleShape,colors=ButtonDefaults.buttonColors(containerColor=purple,contentColor=Color.White),contentPadding=PaddingValues(0.dp)){Text(if(conversation||generating||listen)"■" else "🎙",fontSize=27.sp)}
+                                Button(onClick={if(conversation)endConversation()else if(generating){stopGeneration();stopSpeech()}else mic()},modifier=Modifier.size(76.dp),shape=CircleShape,colors=ButtonDefaults.buttonColors(containerColor=purple,contentColor=Color.White),contentPadding=PaddingValues(0.dp)){Text(if(conversation||generating||listen)"■" else "🎙",fontSize=27.sp)}
                                 FilledTonalIconButton(onClick={tab=2},modifier=Modifier.size(48.dp)){Text("⚙",fontSize=22.sp)}
                             }
                             if(voiceBusy)TextButton(onClick={conversation=false;stopSpeech();speechMessage="Остановлено"}){Text("Остановить озвучивание")} else if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
@@ -485,16 +562,41 @@ private fun speechChunks(raw:String):List<String>{
                         }
                     }else if(tab==0){
                         LazyColumn(state=list,modifier=Modifier.weight(1f).fillMaxWidth(),contentPadding=PaddingValues(14.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-                            if(entries.isEmpty()&&partial.isBlank())item{Column(Modifier.fillMaxWidth().padding(top=28.dp),horizontalAlignment=Alignment.CenterHorizontally){Orb(false,Modifier.width(180.dp).height(160.dp));Text("Чем могу помочь?",fontSize=24.sp,fontWeight=FontWeight.Bold)}}
+                            if(entries.isEmpty()&&partial.isBlank())item{Column(Modifier.fillMaxWidth().padding(top=28.dp),horizontalAlignment=Alignment.CenterHorizontally){Orb(false,Modifier.width(180.dp).height(160.dp));Text("Чем могу помочь?",fontSize=24.sp,fontWeight=FontWeight.Bold);if(!canAnswer)TextButton(onClick={tab=2}){Text("Подключить Groq или скачать модель")}}}
                             items(entries){m->Bubble(m,onSpeak={if(playingText==m.text&&voiceBusy){stopSpeech();speechMessage="Остановлено"}else speak(m.text)},active=playingText==m.text&&voiceBusy,actionsEnabled=!listen&&!generating)}
                             if(partial.isNotBlank())item{Bubble(Entry("assistant",partial),isPartial=true)}
                             if(generating)item{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("Генерация…",color=sub)}}
                         }
                         Row(Modifier.padding(horizontal=14.dp),verticalAlignment=Alignment.CenterVertically){Text(if(listen&&dictate)status else if(speechMessage.isNotBlank())speechMessage else status,color=sub,fontSize=12.sp,modifier=Modifier.weight(1f));TextButton(onClick={tab=1}){Text("Голос")}}
-                        Row(Modifier.padding(horizontal=10.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(selected=m==mode,onClick={mode=m},label={Text(m)},enabled=!generating)}}
+                        Row(Modifier.padding(horizontal=10.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(selected=m==mode,onClick={chooseMode(m)},label={Text(m)},enabled=!generating)}}
                     }else{
                         LazyColumn(contentPadding=PaddingValues(18.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                             item{Text("Настройки",fontSize=25.sp,fontWeight=FontWeight.Bold)}
+                            item{
+                                Text("Движок нейросети",fontWeight=FontWeight.SemiBold)
+                                Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                                    listOf("Авто","Groq","Локально").forEach{v->FilterChip(provider==v,{chooseProvider(v)},{Text(v)},enabled=!generating&&!checking)}
+                                }
+                                Text("Авто использует Groq с вашим ключом, при сбое — скачанную локальную модель. Groq передаёт вопрос и недавний контекст на сервер.",color=sub,fontSize=12.sp)
+                                Text(if(hasKey)"API-ключ зашифрован и сохранён на телефоне" else "API-ключ Groq не добавлен",color=sub)
+                                OutlinedTextField(keyInput,{keyInput=it.take(256)},label={Text("API-ключ Groq")},placeholder={Text("gsk_…")},singleLine=true,visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password),modifier=Modifier.fillMaxWidth(),enabled=!generating&&!checking)
+                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                    Button(onClick={
+                                        try{keyStore.save(keyInput.trim());keyInput="";hasKey=true;models=emptyList();chooseProvider("Авто");checkCloud()}
+                                        catch(e:Exception){connection="Не удалось сохранить ключ. Проверьте формат gsk_…"}
+                                    },enabled=keyInput.isNotBlank()&&!generating&&!checking){Text("Сохранить")}
+                                    OutlinedButton(onClick={checkCloud()},enabled=hasKey&&!checking&&!generating){Text("Проверить")}
+                                }
+                                if(hasKey)TextButton(onClick={keyStore.clear();hasKey=false;models=emptyList();connection="Ключ удалён";keyInput=""},enabled=!generating&&!checking){Text("Удалить ключ")}
+                                if(checking)LinearProgressIndicator(Modifier.fillMaxWidth())
+                                if(connection.isNotBlank())Text(connection,color=sub,fontSize=13.sp)
+                                OutlinedButton(onClick={showModels=true},enabled=models.isNotEmpty()&&!checking&&!generating,modifier=Modifier.fillMaxWidth()){Text(if(selectedModel.isBlank())"Модель: автоматически" else selectedModel)}
+                                if(models.isEmpty()&&hasKey)Text("Нажмите «Проверить» для загрузки списка моделей.",color=sub,fontSize=12.sp)
+                                Text("Автономная модель",fontWeight=FontWeight.SemiBold)
+                                if(ready)Text("Скачана · готова к работе",color=sub)
+                                else if(downloading){LinearProgressIndicator(progress={pct/100f},modifier=Modifier.fillMaxWidth());Text("$pct% · $status");TextButton(onClick={download.cancel();loadingJob?.cancel()}){Text("Приостановить")}}
+                                else OutlinedButton(onClick={startDownload()},enabled=!generating){Text("Скачать локальную модель · 491 МБ")}
+                            }
                             item{Row(verticalAlignment=Alignment.CenterVertically){Text("Озвучивать голосовые ответы",Modifier.weight(1f));Switch(voiceAuto,{voiceAuto=it;voicePrefs.edit().putBoolean("auto",it).apply()})}}
                             item{
                                 Text("Озвучивание всегда использует выбранный голос ALEX PRO.",color=sub,fontSize=12.sp)
@@ -512,7 +614,7 @@ private fun speechChunks(raw:String):List<String>{
                                 Slider(value=speechRate,onValueChange={speechRate=it;voicePrefs.edit().putFloat("neural_rate",it).apply()},valueRange=.75f..1.15f,enabled=!voiceBusy)
                                 if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
                             }
-                            item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{mode=m},{Text(m)},enabled=!generating)}}}
+                            item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{chooseMode(m)},{Text(m)},enabled=!generating)}}}
                             item{
                                 Text("Обновления",fontWeight=FontWeight.SemiBold)
                                 Row(verticalAlignment=Alignment.CenterVertically){Text("Автоматически скачивать",Modifier.weight(1f));Switch(autoUpdate,{autoUpdate=it;updatePrefs.edit().putBoolean("auto",it).apply();if(it)checkUpdates()})}
@@ -528,6 +630,16 @@ private fun speechChunks(raw:String):List<String>{
             }
         }
         if(updateDialog)AlertDialog(onDismissRequest={updateDialog=false},title={Text(if(updateFile!=null)"Доступно обновление" else "Обновления")},text={Text(if(updateFile!=null)"ALEX PRO "+availableUpdate?.version+"\n"+updateText else updateText)},confirmButton={TextButton(onClick={if(updateFile!=null)installUpdate() else updateDialog=false}){Text(if(updateFile!=null)"Установить" else "OK")}},dismissButton={if(updateFile!=null)TextButton(onClick={updateDialog=false}){Text("Позже")}})
+        if(showModels)AlertDialog(onDismissRequest={showModels=false},title={Text("Модель Groq")},text={
+            LazyColumn(Modifier.heightIn(max=420.dp)){
+                items(listOf("")+models){m->
+                    Row(verticalAlignment=Alignment.CenterVertically){
+                        RadioButton(selectedModel==m,onClick={selectedModel=m;cloudPrefs.edit().putString("model",m).apply();showModels=false})
+                        Text(if(m.isEmpty())"Автоматически" else m,modifier=Modifier.weight(1f))
+                    }
+                }
+            }
+        },confirmButton={TextButton(onClick={showModels=false}){Text("Закрыть")}})
         if(showVoices)AlertDialog(onDismissRequest={stopSpeech();showVoices=false},title={Text("Выбор голоса")},text={
             LazyColumn(Modifier.heightIn(max=420.dp)){
                 item{Text("До загрузки движка воспроизводится образец. После загрузки — тот же голос, что и в ответах.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
