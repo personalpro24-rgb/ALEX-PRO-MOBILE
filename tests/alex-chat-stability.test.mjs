@@ -16,6 +16,7 @@ globalThis.fetch=async (input,opts={})=>{
   if(u.endsWith('/chat/completions')){
     upstreamCalls++; const p=JSON.parse(opts.body); calls.push(p.model); context=p.messages;maxTokens=p.max_completion_tokens;assert.equal(p.stream,false);
     if(scenario==='fallback'&&p.model==='llama-3.3-70b-versatile')return Response.json({}, {status:429});
+    if(scenario==='upstream502'&&p.model==='llama-3.3-70b-versatile')return Response.json({}, {status:502});
     if(scenario==='network')throw Error('network');
     return Response.json({choices:[{message:{content:scenario==='empty'?'':'Привет! Полный ответ.'},finish_reason:'stop'}]});
   }
@@ -45,4 +46,8 @@ test('deletion scoped to authenticated user, single and all',async()=>{
 });
 test('models advertises protocol, no chat quota spent',async()=>{
   const prev=upstreamCalls; const r=await call({action:'models'});assert.equal(r.status,200);assert.equal((await r.json()).protocol,2);assert.equal(upstreamCalls,prev);
+});
+
+test('explicit upstream 502 switches to backup model',async()=>{
+  scenario='upstream502';calls=[];const r=await call({...chat,mode:'smart',response_format:'json'});assert.equal(r.status,200);assert.deepEqual(calls,['llama-3.3-70b-versatile','llama-3.1-8b-instant']);assert.equal(lastFinish.p_model,'llama-3.1-8b-instant');scenario='ok';
 });
