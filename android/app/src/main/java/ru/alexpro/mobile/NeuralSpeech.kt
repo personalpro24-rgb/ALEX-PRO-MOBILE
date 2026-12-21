@@ -33,7 +33,10 @@ import kotlin.math.roundToInt
 internal enum class NeuralVoice(val title:String,val sid:Int){
     F1("Женский 1",0),F2("Женский 2",1),F3("Женский 3",2),F4("Женский 4",3),F5("Женский 5",4),
     M1("Мужской 1",5),M2("Мужской 2",6),M3("Мужской 3",7),M4("Мужской 4",8),M5("Мужской 5",9);
-    val id get()=name.lowercase()
+    val id get()=name.lowercase(java.util.Locale.ROOT)
+    companion object {
+        fun fromId(id:String?):NeuralVoice=entries.firstOrNull{it.id==id}?:M1
+    }
 }
 internal class NeuralSpeech(private val context:Context){
     private data class Part(val name:String,val size:Long,val sha:String)
@@ -138,7 +141,7 @@ internal class NeuralSpeech(private val context:Context){
                 }
                 try{
                     for(audio in audioQueue){
-                        progress("Говорю…")
+                        progress("Говорю: ${v.title}…")
                         play(audio.samples,audio.rate)
                     }
                 }finally{producer.cancel();audioQueue.cancel()}
