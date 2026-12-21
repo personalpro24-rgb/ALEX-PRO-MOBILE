@@ -524,7 +524,7 @@ private fun speechChunks(raw:String):List<String>{
                             if(partial.isNotBlank())item{Bubble(Entry("assistant",partial),isPartial=true)}
                             if(generating)item{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("Генерация…",color=sub)}}
                         }
-                        Row(Modifier.padding(horizontal=14.dp),verticalAlignment=Alignment.CenterVertically){Text(if(listen&&dictate)status else if(speechMessage.isNotBlank())speechMessage else status,color=sub,fontSize=12.sp,modifier=Modifier.weight(1f));TextButton(onClick={tab=1}){Text("Голос")}}
+                        Row(Modifier.padding(horizontal=14.dp),verticalAlignment=Alignment.CenterVertically){Text(if(listen&&dictate)status else if(speechMessage.isNotBlank())speechMessage else status,color=sub,fontSize=12.sp,modifier=Modifier.weight(1f))}
                         Row(Modifier.padding(horizontal=10.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(selected=m==mode,onClick={chooseMode(m)},label={Text(m)},enabled=!generating)}}
                     }else{
                         LazyColumn(contentPadding=PaddingValues(18.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
