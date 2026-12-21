@@ -39,25 +39,25 @@ class ModelDownload(context:Context){
         val call=client.newCall(request);running=call
         try{
             call.execute().use { r ->
-                if(r.code==416 && offset>0){tmp.delete();error("Повторите загрузку модели")}
+                if(r.code==416 && offset>0){tmp.delete();error("Повторите загрузку")}
                 check(r.isSuccessful){"Загрузка недоступна: HTTP ${r.code}"}
                 if(r.code!=206){offset=0}
                 else check(r.header("Content-Range")?.startsWith("bytes $offset-")==true){"Некорректное продолжение загрузки"}
                 val body=r.body?:error("Пустой ответ")
                 val total=if(body.contentLength()>0)offset+body.contentLength() else 491_000_000L
-                require(total in 400_000_000L..600_000_000L){"Неверный размер модели"}
+                require(total in 400_000_000L..600_000_000L){"Неверный размер файла"}
                 body.byteStream().use{ input -> java.io.FileOutputStream(tmp,offset>0).use{ output ->
                     val b=ByteArray(65536);var count=offset;var last=-1
-                    while(true){coroutineContext.ensureActive();val n=input.read(b);if(n<0)break;count+=n;check(count<=600_000_000L){"Файл слишком большой"};output.write(b,0,n);val pct=(count*100/total).toInt().coerceIn(0,99);if(pct!=last){last=pct;progress(pct,"Загрузка модели")}}
+                    while(true){coroutineContext.ensureActive();val n=input.read(b);if(n<0)break;count+=n;check(count<=600_000_000L){"Файл слишком большой"};output.write(b,0,n);val pct=(count*100/total).toInt().coerceIn(0,99);if(pct!=last){last=pct;progress(pct,"Загрузка файлов")}}
                 }}
             }
-            progress(99,"Проверка модели")
+            progress(99,"Проверка файлов")
             val digest=MessageDigest.getInstance("SHA-256")
             tmp.inputStream().use{ input -> val b=ByteArray(65536);while(true){coroutineContext.ensureActive();val n=input.read(b);if(n<0)break;digest.update(b,0,n)}}
             val actual=digest.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
-            if(actual!=SHA){tmp.delete();error("Контрольная сумма не совпала. Загрузите модель заново.")}
-            check(tmp.renameTo(model)){"Не удалось сохранить модель"}
-            progress(100,"Модель готова")
+            if(actual!=SHA){tmp.delete();error("Проверка файлов не пройдена. Повторите загрузку.")}
+            check(tmp.renameTo(model)){"Не удалось сохранить файлы"}
+            progress(100,"Готово")
         }finally{running=null}
     }
 }
