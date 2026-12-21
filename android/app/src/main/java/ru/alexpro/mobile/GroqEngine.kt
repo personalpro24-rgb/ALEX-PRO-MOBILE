@@ -68,7 +68,7 @@ internal class GroqEngine(context: Context) {
             403 -> "Облачный сервер запретил доступ"
             422 -> "Авторизация облачного сервера недоступна"
             429 -> "Достигнут лимит запросов. Попробуйте позже"
-            400,404 -> "Модель или запрос не поддерживается. Обновите список моделей"
+            400,404 -> "Запрос не поддерживается"
             else -> "Облачный сервер недоступен: HTTP ${response.code}"
         })
     }
@@ -102,16 +102,8 @@ internal class GroqEngine(context: Context) {
         if (stopped()) error("Генерация остановлена")
         return execute(true)
     }
-    fun models(): List<String> = try {
-        open(JSONObject().put("action","models")).use { r ->
-            checkResponse(r)
-            val items = JSONObject(r.body?.string() ?: error("Пустой ответ")).getJSONArray("models")
-            (0 until items.length()).map { items.getString(it) }.filter { isChatModel(it) }.distinct().sorted()
-                .also { check(it.isNotEmpty()) { "Нет доступных текстовых моделей" } }
-        }
-    } finally { running = null }
-    fun stream(model: String, thread: String, prompt: String, max: Int, stopped: () -> Boolean, emit: (String) -> Unit) {
-        val payload = JSONObject().put("action","chat").put("model",model).put("thread_id",thread)
+    fun stream(mode: String, thread: String, prompt: String, max: Int, voice: Boolean, stopped: () -> Boolean, emit: (String) -> Unit) {
+        val payload = JSONObject().put("action","chat").put("mode",mode).put("voice",voice).put("thread_id",thread)
             .put("prompt",prompt).put("max_tokens",max)
         try {
             if (stopped()) return
@@ -129,20 +121,15 @@ internal class GroqEngine(context: Context) {
                     if (delta.isNotEmpty() && delta != "null") emit(delta)
                     if (json.optBoolean("done")) { done = true; break }
                 }
-                check(done || stopped()) { "Поток облачной модели прерван" }
+                check(done || stopped()) { "Ответ прерван" }
             }
         } finally { running = null }
     }
     companion object {
-        fun isChatModel(id: String): Boolean {
-            val s = id.lowercase()
-            return listOf("whisper","tts","orpheus","guard","safeguard","moderation","embedding","rerank","audio","speech").none { s.contains(it) }
-        }
-        fun choose(models: List<String>, selected: String, fast: Boolean): String {
-            if (selected.isNotBlank() && selected in models) return selected
-            val order = if (fast) listOf("llama-3.1-8b-instant","openai/gpt-oss-20b","llama-3.3-70b-versatile","openai/gpt-oss-120b")
-            else listOf("llama-3.3-70b-versatile","openai/gpt-oss-120b","openai/gpt-oss-20b","llama-3.1-8b-instant")
-            return order.firstOrNull { it in models } ?: models.firstOrNull() ?: error("Нет доступных моделей")
+        fun requestMode(label: String): String = when(label) {
+            "Быстро" -> "fast"
+            "Умно" -> "smart"
+            else -> "auto"
         }
     }
 }

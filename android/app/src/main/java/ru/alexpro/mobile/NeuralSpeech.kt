@@ -69,10 +69,10 @@ internal class NeuralSpeech(private val context:Context){
                 val body=r.body?:error("Пустой ответ")
                 body.byteStream().use{input->java.io.FileOutputStream(temp,offset>0).use{output->
                     var bytes=offset;var last=-1;val b=ByteArray(65536)
-                    while(true){coroutineContext.ensureActive();val n=input.read(b);if(n<0)break;bytes+=n;check(bytes<=p.size){"Неверный размер файла"};output.write(b,0,n);val pct=((completed+bytes)*100/total).toInt().coerceIn(0,99);if(pct!=last){last=pct;progress("Загрузка речевого движка: $pct%")}}
+                    while(true){coroutineContext.ensureActive();val n=input.read(b);if(n<0)break;bytes+=n;check(bytes<=p.size){"Неверный размер файла"};output.write(b,0,n);val pct=((completed+bytes)*100/total).toInt().coerceIn(0,99);if(pct!=last){last=pct;progress("Подготовка голоса: $pct%")}}
                 }}
             }
-            progress("Проверка движка…")
+            progress("Проверка файлов голоса…")
             val digest=MessageDigest.getInstance("SHA-256")
             temp.inputStream().use{input->val b=ByteArray(65536);while(true){coroutineContext.ensureActive();val n=input.read(b);if(n<0)break;digest.update(b,0,n)}}
             val sha=digest.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
@@ -82,7 +82,7 @@ internal class NeuralSpeech(private val context:Context){
             File(dir,p.name+".ok").writeText(p.sha)
             completed+=p.size
         }
-        progress("Речевой движок готов")
+        progress("Голос готов")
     }
     suspend fun download(v:NeuralVoice,progress:(String)->Unit)=withContext(Dispatchers.IO){mutex.withLock{prepare(progress)}}
     suspend fun preview(v:NeuralVoice)=withContext(Dispatchers.IO){

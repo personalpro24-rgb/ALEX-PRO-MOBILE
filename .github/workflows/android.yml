@@ -20,12 +20,6 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-      - name: Fetch pinned llama.cpp
-        run: |
-          git clone --depth 1 --branch b5046 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
-          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
-          mkdir -p android/app/src/main/assets
-          cp android/app/src/main/cpp/llama.cpp/LICENSE android/app/src/main/assets/llama-LICENSE.txt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -101,6 +95,12 @@ jobs:
           [[ "$actual" =~ ^[0-9a-f]{64}$ && "$actual" == "${EXPECTED_CERT,,}" ]]
           test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' cert.txt)" -eq 1
           "$bt/zipalign" -P 16 -c 4 signed.apk
+          python - <<'PY2'
+          import zipfile
+          with zipfile.ZipFile("signed.apk") as z:
+              assert not any("alexlocal" in n or "llama" in n.lower() or n.endswith(".gguf") for n in z.namelist()), "Obsolete local engine packaged"
+              assert any("sherpa" in n.lower() for n in z.namelist()), "Voice runtime missing"
+          PY2
           "$bt/aapt" dump badging signed.apk > badging.txt
           python - <<'PY2'
           import hashlib,json,pathlib,re
