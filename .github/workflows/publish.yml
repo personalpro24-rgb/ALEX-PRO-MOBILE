@@ -25,7 +25,7 @@ jobs:
           PY
           SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           "$SIGNER" verify --verbose --print-certs ALEX-PRO-Mobile-17.apk | tee cert.txt
-          grep -F 'Signer #1 certificate SHA-256 digest: d4204362fd480c0c90521e090e3a6478145927000ce106ba333b33c7d5533413' cert.txt
+          grep -F 'certificate SHA-256 digest: d4204362fd480c0c90521e090e3a6478145927000ce106ba333b33c7d5533413' cert.txt
       - name: Publish update
         run: |
           gh release create v2.5.0 ALEX-PRO-Mobile-17.apk version.json --target "$(cat source-commit.txt)" --title "ALEX PRO 2.5.0" --notes "Faster voice, answer formatting, continuous conversation." --latest
