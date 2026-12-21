@@ -127,7 +127,7 @@ private fun speechChunks(raw:String):List<String>{
         .replace(Regex("""(?m)^\s*[-*•]\s+"""),"")
         .replace(Regex("""(?m)^\s*#{1,6}\s*"""),"")
         .replace(Regex("""[*_\x60~]+"""),"")
-        .replace(Regex("""(?iu)(?:alex\s*pro|алекс\s*пр[оа])(?:\u0301)?"""),"А́лекс, Про́")
+        .replace(Regex("""(?iu)(?:alex\s*pro|алекс\s*пр[оа])(?:\u0301)?"""),"Алекс Про́")
         .replace(Regex("""[\n\r]+"""),". ")
         .replace(Regex("""([.!?])\s*\.+"""),"$1 ")
         .replace(Regex("""\s+""")," ").trim()
@@ -139,8 +139,8 @@ private fun speechChunks(raw:String):List<String>{
     var end=iterator.next()
     while(end!=BreakIterator.DONE){
         var sentence=cleaned.substring(start,end).trim()
-        while(sentence.length>700){
-            val cut=sentence.lastIndexOf(' ',700).takeIf{it>300}?:700
+        while(sentence.length>230){
+            val cut=sentence.lastIndexOf(' ',230).takeIf{it>100}?:230
             chunks.add(sentence.substring(0,cut).trim())
             sentence=sentence.substring(cut).trim()
         }
@@ -174,7 +174,7 @@ private fun speechChunks(raw:String):List<String>{
     var voiceResult by remember{mutableStateOf("")}
     var recognizer by remember{mutableStateOf<SpeechRecognizer?>(null)}
     val neural=remember{NeuralSpeech(context)}
-    var selectedVoice by remember{mutableStateOf(NeuralVoice.entries.firstOrNull{it.id==voicePrefs.getString("neural_voice","denis")}?:NeuralVoice.DENIS)}
+    var selectedVoice by remember{mutableStateOf(NeuralVoice.entries.firstOrNull{it.id==voicePrefs.getString("supertonic_voice","m1")}?:NeuralVoice.M1)}
     var showVoices by remember{mutableStateOf(false)}
     var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("neural_rate",1f).coerceIn(.75f,1.15f))}
     var speechMessage by remember{mutableStateOf("")}
@@ -190,7 +190,7 @@ private fun speechChunks(raw:String):List<String>{
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
     fun stopSpeech(){voiceJob?.cancel();speaking=false;voiceBusy=false}
     fun chooseVoice(v:NeuralVoice){
-        stopSpeech();selectedVoice=v;voicePrefs.edit().putString("neural_voice",v.id).apply();speechMessage=""
+        stopSpeech();selectedVoice=v;voicePrefs.edit().putString("supertonic_voice",v.id).apply();speechMessage=""
     }
     fun speak(text:String){
         if(text.isBlank())return
@@ -206,6 +206,15 @@ private fun speechChunks(raw:String):List<String>{
                 speechMessage=""
             }catch(e:CancellationException){throw e}
             catch(e:Throwable){speechMessage=e.message?:"Не удалось озвучить ответ"}
+            finally{if(voiceJob==coroutineContext[Job]){voiceBusy=false;speaking=false}}
+        }
+    }
+    fun previewVoice(v:NeuralVoice){
+        stopSpeech();voiceBusy=true;speaking=true;speechMessage="Прослушивание…"
+        voiceJob=scope.launch{
+            try{neural.preview(v);speechMessage=""}
+            catch(e:CancellationException){throw e}
+            catch(e:Throwable){speechMessage="Не удалось воспроизвести образец"}
             finally{if(voiceJob==coroutineContext[Job]){voiceBusy=false;speaking=false}}
         }
     }
@@ -360,12 +369,12 @@ private fun speechChunks(raw:String):List<String>{
                             item{
                                 Text("Голос ALEX PRO",fontWeight=FontWeight.SemiBold)
                                 OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating&&!voiceBusy){Text(selectedVoice.title+"  ▾")}
-                                if(selectedVoice !in installedVoices)Text("Первая загрузка голоса: около 63 МБ",color=sub,fontSize=13.sp)
+                                if(selectedVoice !in installedVoices)Text("Все 10 голосов: одна загрузка около 145 МБ",color=sub,fontSize=13.sp)
                                 Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
                                     if(voiceBusy)TextButton(onClick={stopSpeech();speechMessage="Остановлено"}){Text("Остановить")}
                                     else{
-                                        if(selectedVoice !in installedVoices)TextButton(onClick={installVoice()},enabled=!listen&&!generating){Text("Загрузить голос")}
-                                        TextButton(onClick={speak(voiceSample)},enabled=!listen&&!generating){Text("Прослушать")}
+                                        if(selectedVoice !in installedVoices)TextButton(onClick={installVoice()},enabled=!listen&&!generating){Text("Загрузить голоса")}
+                                        TextButton(onClick={previewVoice(selectedVoice)},enabled=!listen&&!generating){Text("Прослушать")}
                                     }
                                 }
                                 Text("Скорость речи · ${(speechRate*100).roundToInt()}%",color=sub)
@@ -373,22 +382,24 @@ private fun speechChunks(raw:String):List<String>{
                                 if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
                             }
                             item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{mode=m},{Text(m)},enabled=!generating)}}}
-                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 2.0.0\nСоздатель проекта: Юрий",color=sub)}
+                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 2.1.0\nСоздатель проекта: Юрий",color=sub)}
                         }
                     }
                 }
             }
         }
-        if(showVoices)AlertDialog(onDismissRequest={showVoices=false},title={Text("Выбор голоса")},text={
-            Column{
-                NeuralVoice.entries.forEach{v->
+        if(showVoices)AlertDialog(onDismissRequest={stopSpeech();showVoices=false},title={Text("Выбор голоса")},text={
+            LazyColumn(Modifier.heightIn(max=420.dp)){
+                item{Text("Прослушайте образцы. Они доступны без загрузки голосов.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
+                items(NeuralVoice.entries.toList()){v->
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        RadioButton(selected=v==selectedVoice,onClick={chooseVoice(v);showVoices=false})
-                        Column(Modifier.weight(1f)){Text(v.title,fontSize=14.sp);Text(if(v in installedVoices)"Загружен" else "Загрузка около 63 МБ",color=sub,fontSize=12.sp)}
+                        RadioButton(selected=v==selectedVoice,onClick={chooseVoice(v)})
+                        Text(v.title,modifier=Modifier.weight(1f),fontSize=14.sp)
+                        TextButton(onClick={previewVoice(v)}){Text("▶",fontSize=18.sp)}
                     }
                 }
             }
-        },confirmButton={TextButton(onClick={showVoices=false}){Text("Готово")}})
+        },confirmButton={TextButton(onClick={stopSpeech();showVoices=false}){Text("Готово")}})
 
     }
 }
