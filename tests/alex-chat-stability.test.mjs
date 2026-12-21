@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+let deletedPath, deleteFails=false;
 let handle, status='ok', lastFinish, upstreamCalls=0, context, maxTokens, scenario='ok', save=true, calls=[];
 const uid='12345678-1234-1234-1234-123456789abc';
 globalThis.Deno={env:{get:k=>({SUPABASE_URL:'https://test.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'server',SUPABASE_ANON_KEY:'public',GROQ_API_KEY:'groq'})[k]},serve:f=>handle=f};
@@ -10,6 +11,7 @@ globalThis.fetch=async (input,opts={})=>{
   if(u.endsWith('/rpc/alex_chat_reserve'))return Response.json(status);
   if(u.endsWith('/rpc/alex_chat_finish')){lastFinish=JSON.parse(opts.body);return Response.json(save);}
   if(u.includes('alex_chat_memory'))return Response.json([]);
+  if(u.includes('alex_chat_turns')&&opts.method==='DELETE'){deletedPath=u;return new Response(null,{status:deleteFails?503:204});}
   if(u.includes('alex_chat_turns'))return Response.json([{prompt:'прошлый вопрос',answer:'прошлый ответ'}]);
   if(u.endsWith('/chat/completions')){
     upstreamCalls++; const p=JSON.parse(opts.body); calls.push(p.model); context=p.messages;maxTokens=p.max_completion_tokens;assert.equal(p.stream,false);
@@ -30,3 +32,17 @@ test('empty answer never becomes success',async()=>{scenario='empty';assert.equa
 test('network failure releases lease without exposing partial response',async()=>{scenario='network';assert.equal((await call(chat)).status,502);assert.equal(lastFinish.p_ok,false);scenario='ok';});
 test('DB failure never emits completion',async()=>{save=false;const r=await call(chat);assert.equal(r.status,503);assert.doesNotMatch(await r.text(),/"done":true/);save=true;});
 test('token budget clamped',async()=>{await call({...chat,max_tokens:900000});assert.equal(maxTokens,4096);});
+
+
+test('JSON negotiation returns saved completion',async()=>{
+  const r=await call({...chat,response_format:'json'});assert.equal(r.status,200);assert.equal((await r.json()).answer,lastFinish.p_answer);assert.equal(lastFinish.p_ok,true);
+});
+test('deletion scoped to authenticated user, single and all',async()=>{
+  assert.equal((await call({action:'delete',thread_id:'invalid'})).status,400);
+  const r=await call({action:'delete',thread_id:uid});assert.equal(r.status,200);assert.equal((await r.json()).ok,true);assert.match(deletedPath,new RegExp('user_id=eq.'+uid+'&thread_id=eq.'+uid));
+  assert.equal((await call({action:'delete'})).status,200);assert.ok(deletedPath.endsWith('user_id=eq.'+uid));
+  deleteFails=true;assert.equal((await call({action:'delete'})).status,503);deleteFails=false;
+});
+test('models advertises protocol, no chat quota spent',async()=>{
+  const prev=upstreamCalls; const r=await call({action:'models'});assert.equal(r.status,200);assert.equal((await r.json()).protocol,2);assert.equal(upstreamCalls,prev);
+});
