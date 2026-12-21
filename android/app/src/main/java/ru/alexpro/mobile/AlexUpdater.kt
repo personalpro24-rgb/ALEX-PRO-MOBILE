@@ -21,7 +21,7 @@ data class MobileUpdate(val code: Long, val version: String, val url: String, va
 class AlexUpdater(private val context: Context) {
     private val repo = "personalpro24-rgb/ALEX-PRO-MOBILE"
     private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS).followSslRedirects(false).followRedirects(false).build()
+        .readTimeout(45, TimeUnit.SECONDS).followSslRedirects(false).followRedirects(true).build()
     private val maxSize = 200L * 1024 * 1024
 
     @Suppress("DEPRECATION")
@@ -58,10 +58,47 @@ class AlexUpdater(private val context: Context) {
         }
     }
 
+    suspend fun checkPublic(): MobileUpdate? = withContext(Dispatchers.IO) {
+        val current = version(context.packageManager.getPackageInfo(context.packageName, 0))
+        val root = "https://github.com/$repo/releases"
+        val request = Request.Builder().url("$root/latest/download/version.json")
+            .header("Cache-Control", "no-cache").build()
+        client.newCall(request).execute().use { r ->
+            if (r.code == 404) return@withContext null
+            check(r.isSuccessful) {"Проверка обновлений: HTTP ${r.code}"}
+            val manifest=JSONObject(r.body?.string() ?: error("Пустой ответ"))
+            val code=manifest.getLong("code")
+            val name=manifest.getString("version")
+            val size=manifest.getLong("size")
+            val digest=manifest.getString("sha256")
+            require(code in 1..999999999 && name.matches(Regex("[0-9]+[.][0-9]+[.][0-9]+")) && size in 1..maxSize && digest.matches(Regex("[a-fA-F0-9]{64}"))) {"Неверные данные обновления"}
+            if(code<=current) return@withContext null
+            MobileUpdate(code,name,"$root/download/v$name/ALEX-PRO-Mobile-$code.apk",size,digest)
+        }
+    }
+
+    private fun validateApk(apk: File, update: MobileUpdate) {
+        val pm = context.packageManager
+        val installed = pm.getPackageInfo(context.packageName, signingFlags)
+        val incoming = pm.getPackageArchiveInfo(apk.absolutePath, signingFlags) ?: error("Некорректный APK")
+        require(incoming.packageName == context.packageName && version(incoming) == update.code && version(incoming) > version(installed)) { "Не та версия ALEX PRO" }
+        val signers = signerSet(installed)
+        require(signers.isNotEmpty() && signerSet(incoming) == signers) { "Подпись APK не совпадает. Обновление остановлено." }
+    }
+
     suspend fun download(update: MobileUpdate, progress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val tmp = File(dir, "download.tmp.apk")
         val apk = File(dir, "alex-update.apk")
+        if (apk.isFile && apk.length()==update.size && update.sha256!=null) {
+            val cached = MessageDigest.getInstance("SHA-256")
+            apk.inputStream().use { input -> val b=ByteArray(65536); while(true){val n=input.read(b);if(n<0)break;cached.update(b,0,n)} }
+            if(cached.digest().joinToString(""){ "%02x".format(it.toInt() and 255) }.equals(update.sha256,true)){
+                validateApk(apk,update)
+                withContext(Dispatchers.Main){progress(100)}
+                return@withContext apk
+            }
+        }
         try {
             val digest = MessageDigest.getInstance("SHA-256")
             client.newCall(Request.Builder().url(update.url).build()).execute().use { response ->
@@ -90,12 +127,7 @@ class AlexUpdater(private val context: Context) {
                 val hash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
                 require(hash.equals(update.sha256, true)) { "Контрольная сумма APK не совпадает" }
             }
-            val pm = context.packageManager
-            val installed = pm.getPackageInfo(context.packageName, signingFlags)
-            val incoming = pm.getPackageArchiveInfo(tmp.absolutePath, signingFlags) ?: error("Некорректный APK")
-            require(incoming.packageName == context.packageName && version(incoming) == update.code && version(incoming) > version(installed)) { "Не та версия ALEX PRO" }
-            val signers = signerSet(installed)
-            require(signers.isNotEmpty() && signerSet(incoming) == signers) { "Подпись APK не совпадает. Обновление остановлено." }
+            validateApk(tmp,update)
             if (apk.exists()) apk.delete()
             check(tmp.renameTo(apk)) { "Не удалось сохранить APK" }
             apk
@@ -105,7 +137,7 @@ class AlexUpdater(private val context: Context) {
     fun install(activity: Context, apk: File) {
         if (!context.packageManager.canRequestPackageInstalls()) {
             activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
-            error("Разрешите установку из этого источника и снова нажмите «Проверить обновления» → «Обновить».")
+            error("Разрешите установку из этого источника, вернитесь в ALEX PRO и снова нажмите «Установить».")
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", apk)
         activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
