@@ -27,7 +27,7 @@ cfg=sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(superto
     tts_json=str(model/files[4]),unicode_indexer=str(model/files[5]),voice_style=str(model/files[6])),debug=False,num_threads=2,provider="cpu"))
 assert cfg.validate()
 tts=sherpa_onnx.OfflineTts(cfg)
-sample="Привет! Я Алекс Про́. Чем могу вам помочь?"
+sample="Привет! Я Алекс, ПРО́. Чем могу вам помочь?"
 for sid in range(10):
     g=sherpa_onnx.GenerationConfig()
     g.sid=sid
