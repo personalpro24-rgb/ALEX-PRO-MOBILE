@@ -1,0 +1,51 @@
+name: ALEX PRO 3.0 test build
+on:
+  workflow_dispatch:
+  push:
+    branches: ["release-3.0"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch and verify neural voice runtime
+        run: |
+          mkdir -p android/app/libs android/app/src/main/assets/neural
+          curl --retry 3 -fL 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar' -o android/app/libs/sherpa-onnx.aar
+          echo '1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc  android/app/libs/sherpa-onnx.aar' | sha256sum -c
+          curl --retry 3 -fL 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.4/LICENSE' -o android/app/src/main/assets/neural/sherpa-LICENSE.txt
+      - name: Synthesize and test all ten Russian voices
+        run: |
+          python -m pip install --disable-pip-version-check 'sherpa-onnx==1.13.8' numpy soundfile
+          python ci/prepare_supertonic.py
+      - name: Upload voice previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALEX-PRO-voice-previews
+          path: android/app/src/main/assets/neural/preview-*.wav
+          retention-days: 7
+      - name: Compile Android APK
+        working-directory: android
+        run: gradle --no-daemon assembleRelease lintRelease testReleaseUnitTest
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALEX-PRO-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 7
+          if-no-files-found: error
