@@ -74,9 +74,10 @@ Deno.serve(async (req:Request) => {
     if(body.action!=="chat"||typeof body.thread_id!=="string"||!uuid.test(body.thread_id)||typeof body.prompt!=="string"||!body.prompt.trim()||bytes(body.prompt)>12000||typeof body.model!=="string") return json({error:"Некорректный запрос"},400);
     if(!(await availableModels()).includes(body.model)) return json({error:"Модель недоступна, обновите список"},400);
     const prompt=body.prompt.trim(), model=body.model, thread=body.thread_id, id=crypto.randomUUID();
+    const maxTokens=Number.isInteger(body.max_tokens)?Math.max(64,Math.min(4096,body.max_tokens)):4096;
     // Acquire the per-user lease before loading context, so concurrent calls cannot
     // use an outdated snapshot. Reserve the full bounded input+output budget.
-    const reserved=await rpc("alex_chat_reserve",{p_user:uid,p_thread:thread,p_id:id,p_tokens:28096});
+    const reserved=await rpc("alex_chat_reserve",{p_user:uid,p_thread:thread,p_id:id,p_tokens:24000+maxTokens});
     if(reserved!=="ok") return json({error:reserved==="busy"?"Дождитесь окончания предыдущего ответа":"Лимит запросов исчерпан",code:reserved},429);
     const finish=(ok:boolean,answer="")=>rpc("alex_chat_finish",{p_user:uid,p_id:id,p_prompt:prompt,p_answer:answer,p_model:model,p_ok:ok});
     const messages:{role:string;content:string}[]=[];
@@ -97,7 +98,7 @@ Deno.serve(async (req:Request) => {
     const timer=setTimeout(()=>abort.abort(),90000);
     let response:Response;
     try {
-      response=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{Authorization:"Bearer "+groq,"Content-Type":"application/json"},body:JSON.stringify({model,messages,stream:true,max_completion_tokens:4096,temperature:0.5}),signal:abort.signal});
+      response=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{Authorization:"Bearer "+groq,"Content-Type":"application/json"},body:JSON.stringify({model,messages,stream:true,max_completion_tokens:maxTokens,temperature:0.5}),signal:abort.signal});
       if(!response.ok||!response.body){clearTimeout(timer);await finish(false);return json({error:response.status===429?"Лимит провайдера, попробуйте позже":"Модель временно недоступна"},response.status===429?429:502);}
     }catch{clearTimeout(timer);await finish(false);return json({error:"Модель временно недоступна"},502);}
     const reader=response.body!.getReader();
