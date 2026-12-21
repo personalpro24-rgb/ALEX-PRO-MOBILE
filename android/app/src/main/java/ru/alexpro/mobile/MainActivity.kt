@@ -18,6 +18,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -578,7 +580,7 @@ private fun speechChunks(raw:String):List<String>{
     val own=m.role=="user"
     Column(Modifier.fillMaxWidth(),horizontalAlignment=if(own)Alignment.End else Alignment.Start){
         Surface(shape=RoundedCornerShape(18.dp),color=if(own)Color(0xFF192F56) else surface,modifier=Modifier.fillMaxWidth(if(own).85f else .97f).border(1.dp,if(own)blue.copy(alpha=.25f)else purple.copy(alpha=.13f),RoundedCornerShape(18.dp))){
-            Column(Modifier.padding(14.dp)){Text(if(own)"Вы" else "ALEX PRO",color=if(own)sub else blue,fontSize=12.sp,fontWeight=FontWeight.Medium);Spacer(Modifier.height(6.dp));SelectionContainer{Text(if(own)buildAnnotatedString{append(m.text)}else formattedAnswer(if(isPartial)m.text else AnswerFormatting.finish(m.text)),color=Color.White,fontSize=16.sp,lineHeight=24.sp)}
+            Column(Modifier.padding(14.dp)){Text(if(own)"Вы" else "ALEX PRO",color=if(own)sub else blue,fontSize=12.sp,fontWeight=FontWeight.Medium);Spacer(Modifier.height(6.dp));SelectionContainer{if(own)Text(m.text,color=Color.White,fontSize=16.sp,lineHeight=24.sp) else MarkdownAnswer(if(isPartial)m.text else AnswerFormatting.finish(m.text))}
                 if(!own&&onSpeak!=null){
                     Spacer(Modifier.height(6.dp))
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
@@ -611,3 +613,25 @@ private fun formattedAnswer(raw:String)=buildAnnotatedString{
     append(AnswerFormatting.plain(tail,trim=false))
 }
 
+
+@Composable private fun MarkdownAnswer(raw:String){
+    Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
+        for(block in AnswerFormatting.blocks(raw)){
+            when(block.kind){
+                "table" -> Column(Modifier.horizontalScroll(rememberScrollState()).border(1.dp,sub.copy(alpha=.35f))){
+                    block.lines.forEachIndexed { index,line ->
+                        Row(Modifier.background(if(index==0)blue.copy(alpha=.12f) else Color.Transparent)){
+                            AnswerFormatting.cells(line).forEach { cell ->
+                                Text(formattedAnswer(cell),Modifier.width(140.dp).border(.5.dp,sub.copy(alpha=.25f)).padding(8.dp),color=Color.White,fontSize=14.sp,fontWeight=if(index==0)FontWeight.Bold else FontWeight.Normal)
+                            }
+                        }
+                    }
+                }
+                "code" -> Text(block.lines.joinToString("\n"),Modifier.fillMaxWidth().background(Color(0xFF080B14),RoundedCornerShape(8.dp)).padding(10.dp).horizontalScroll(rememberScrollState()),color=Color.White,fontFamily=androidx.compose.ui.text.font.FontFamily.Monospace,fontSize=13.sp)
+                "rule" -> HorizontalDivider(color=sub.copy(alpha=.35f))
+                "heading" -> Text(formattedAnswer(block.lines.first()),color=blue,fontSize=19.sp,fontWeight=FontWeight.Bold)
+                else -> Text(formattedAnswer(block.lines.joinToString("\n")),color=Color.White,fontSize=16.sp,lineHeight=24.sp)
+            }
+        }
+    }
+}
