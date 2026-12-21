@@ -54,6 +54,12 @@ Deno.serve(async (req:Request) => {
     let body;
     try{body=await boundedBody(req);}catch{return json({error:"Некорректный запрос или слишком большой текст"},400);}
     if(!body || typeof body!=="object") return json({error:"Некорректный запрос"},400);
+    if(body.action==="delete"){
+      if(body.thread_id!==undefined && (typeof body.thread_id!=="string"||!uuid.test(body.thread_id)))return json({error:"Некорректный чат"},400);
+      const filter="alex_chat_turns?user_id=eq."+uid+(body.thread_id?"&thread_id=eq."+body.thread_id:"");
+      await db(filter,"DELETE");
+      return json({ok:true});
+    }
     if(body.action==="models") return json({models:await availableModels()});
     const mempath = "alex_chat_memory?user_id=eq."+uid;
     if(body.action==="memory"){

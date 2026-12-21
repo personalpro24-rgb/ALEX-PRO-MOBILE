@@ -239,6 +239,9 @@ private fun speechChunks(raw:String):List<String>{
     var recognizer by remember{mutableStateOf<SpeechRecognizer?>(null)}
     val neural=remember{NeuralSpeech(context)}
     var selectedVoice by remember{mutableStateOf(NeuralVoice.fromId(voicePrefs.getString("supertonic_voice","m1")))}
+    var deleteTarget by remember{mutableStateOf<LocalThread?>(null)}
+    var deleteAll by remember{mutableStateOf(false)}
+    var deleting by remember{mutableStateOf(false)}
     var showPrivacy by remember{mutableStateOf(false)}
     var showVoices by remember{mutableStateOf(false)}
     var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("neural_rate",1f).coerceIn(.75f,1.15f))}
@@ -252,6 +255,19 @@ private fun speechChunks(raw:String):List<String>{
     val list=rememberLazyListState()
     fun persist(){store.save(chats)}
     fun newChat(){suggestions=promptIdeas.shuffled().take(4);val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
+    fun deleteChats(target:LocalThread?){
+        if(deleting)return
+        deleting=true
+        scope.launch{
+            try{
+                withContext(Dispatchers.IO){groq.deleteChats(target?.id)}
+                chats=if(target==null)emptyList() else chats.filterNot{it.id==target.id}
+                if(target==null||chatId==target.id)chatId=""
+                persist();status="История удалена";deleteTarget=null;deleteAll=false
+            }catch(e:Exception){status=e.message?:"Не удалось удалить чат"}
+            finally{deleting=false}
+        }
+    }
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
     fun stopSpeech(){speechEpoch++;voiceJob?.cancel();voiceJob=null;speaking=false;voiceBusy=false;playingText=null}
     fun chooseVoice(v:NeuralVoice){
@@ -424,7 +440,7 @@ private fun speechChunks(raw:String):List<String>{
             ModalDrawerSheet(drawerContainerColor=surface){
                 Row(Modifier.padding(20.dp)){Brand()}
                 Button(onClick={newChat();tab=0;scope.launch{drawer.close()}},enabled=!generating&&!listen,modifier=Modifier.padding(14.dp)){Text("+ Новый чат")}
-                LazyColumn(Modifier.weight(1f)){items(chats){c->NavigationDrawerItem(label={Text(c.title,maxLines=2)},selected=c.id==chatId,onClick={if(!generating&&!listen){chatId=c.id;tab=0;scope.launch{drawer.close()}}})}}
+                LazyColumn(Modifier.weight(1f)){items(chats){c->Row(verticalAlignment=Alignment.CenterVertically){NavigationDrawerItem(label={Text(c.title,maxLines=2)},selected=c.id==chatId,onClick={if(!generating&&!listen){chatId=c.id;tab=0;scope.launch{drawer.close()}}},modifier=Modifier.weight(1f));IconButton(onClick={deleteTarget=c},enabled=!generating&&!deleting){Text("✕")}}}}
                 TextButton(onClick={tab=2;scope.launch{drawer.close()}}){Text("Настройки")}
             }
         }){
@@ -509,6 +525,7 @@ private fun speechChunks(raw:String):List<String>{
                                 if(updateFile!=null)Button(onClick={installUpdate()},enabled=!updateBusy){Text("Установить обновление")}
                                 else OutlinedButton(onClick={checkUpdates(true)},enabled=!updateBusy){Text("Проверить обновления")}
                             }
+                            item{TextButton(onClick={deleteAll=true},enabled=chats.isNotEmpty()&&!generating&&!deleting){Text("Удалить все чаты")}}
                             item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO $appVersion\nСоздатель проекта: Юрий · AlexProApps",color=sub);TextButton(onClick={showPrivacy=true}){Text("Конфиденциальность")}}
                         }
                     }
@@ -516,6 +533,7 @@ private fun speechChunks(raw:String):List<String>{
             }
         }
         if(updateDialog)AlertDialog(onDismissRequest={updateDialog=false},title={Text(if(updateFile!=null)"Доступно обновление" else "Обновления")},text={Text(if(updateFile!=null)"ALEX PRO "+availableUpdate?.version+"\n"+updateText else updateText)},confirmButton={TextButton(onClick={if(updateFile!=null)installUpdate() else updateDialog=false}){Text(if(updateFile!=null)"Установить" else "OK")}},dismissButton={if(updateFile!=null)TextButton(onClick={updateDialog=false}){Text("Позже")}})
+        if(deleteTarget!=null||deleteAll)AlertDialog(onDismissRequest={if(!deleting){deleteTarget=null;deleteAll=false}},title={Text(if(deleteAll)"Удалить все чаты?" else "Удалить чат?")},text={Text("История будет удалена с устройства и сервера без возможности восстановления.")},confirmButton={TextButton(onClick={deleteChats(if(deleteAll)null else deleteTarget)},enabled=!deleting){Text("Удалить")}},dismissButton={TextButton(onClick={deleteTarget=null;deleteAll=false},enabled=!deleting){Text("Отмена")}})
         if(showPrivacy)AlertDialog(onDismissRequest={showPrivacy=false},title={Text("Конфиденциальность")},text={
             Text("Для ответа требуется интернет. Сообщения и контекст передаются облачному серверу Supabase и поставщику языковых моделей Groq. Сервер использует анонимную учётную запись и сохраняет контекст диалогов; история и настройки также сохраняются на устройстве. Не отправляйте пароли и другие чувствительные данные. Распознавание речи и озвучивание выполняются на устройстве; для подготовки голоса могут скачиваться файлы. Ключ доступа к языковым моделям хранится только на сервере.")
         },confirmButton={TextButton(onClick={showPrivacy=false}){Text("Закрыть")}})

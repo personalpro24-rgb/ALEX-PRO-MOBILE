@@ -102,6 +102,12 @@ internal class GroqEngine(context: Context) {
         if (stopped()) error("Генерация остановлена")
         return execute(true)
     }
+    fun deleteChats(thread: String?) {
+        val payload=JSONObject().put("action","delete")
+        if(thread!=null)payload.put("thread_id",thread)
+        try{open(payload).use{r->checkResponse(r);check(JSONObject(r.body?.string()?:"{}").optBoolean("ok"))}}
+        finally{running=null}
+    }
     fun stream(mode: String, thread: String, prompt: String, max: Int, voice: Boolean, stopped: () -> Boolean, emit: (String) -> Unit) {
         val payload = JSONObject().put("action","chat").put("mode",mode).put("voice",voice).put("thread_id",thread)
             .put("prompt",prompt).put("max_tokens",max)
