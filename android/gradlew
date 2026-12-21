@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+VERSION=8.9
+HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
+DIST="$HOME_DIR/wrapper/dists/gradle-$VERSION-bin/local"
+GRADLE="$DIST/gradle-$VERSION/bin/gradle"
+if [ ! -x "$GRADLE" ]; then
+  mkdir -p "$DIST"
+  ARCHIVE="$DIST/gradle-$VERSION-bin.zip"
+  if command -v curl >/dev/null 2>&1; then curl -fL "https://services.gradle.org/distributions/gradle-$VERSION-bin.zip" -o "$ARCHIVE"; else wget -O "$ARCHIVE" "https://services.gradle.org/distributions/gradle-$VERSION-bin.zip"; fi
+  unzip -q -o "$ARCHIVE" -d "$DIST"
+fi
+exec "$GRADLE" "$@"

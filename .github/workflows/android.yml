@@ -1,8 +1,8 @@
-name: Build ALEX PRO Mobile 1.0
+name: Build ALEX PRO Offline
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [android-public-2.3]
 permissions:
   contents: read
 jobs:
@@ -17,13 +17,40 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Extract Mobile 1.0
-        run: unzip -q ALEX-PRO-MOBILE-1.0-SOURCE.zip -d mobile-source
-      - name: Build APK
-        working-directory: mobile-source/android
-        run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
+      - uses: android-actions/setup-android@v3
         with:
-          name: ALEX-PRO-Mobile-1.0
-          path: mobile-source/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Fetch pinned llama.cpp
+        run: |
+          git clone --depth 1 --branch b5046 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
+          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
+          mkdir -p android/app/src/main/assets
+          cp android/app/src/main/cpp/llama.cpp/LICENSE android/app/src/main/assets/llama-LICENSE.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch and verify neural voice runtime
+        run: |
+          mkdir -p android/app/libs android/app/src/main/assets/neural
+          curl --retry 3 -fL 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar' -o android/app/libs/sherpa-onnx.aar
+          echo '1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc  android/app/libs/sherpa-onnx.aar' | sha256sum -c
+          curl --retry 3 -fL 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.4/LICENSE' -o android/app/src/main/assets/neural/sherpa-LICENSE.txt
+      - name: Synthesize and test all ten Russian voices
+        run: |
+          python -m pip install --disable-pip-version-check 'sherpa-onnx==1.13.8' numpy soundfile
+          python ci/prepare_supertonic.py
+      - name: Upload voice previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALEX-PRO-voice-previews
+          path: android/app/src/main/assets/neural/preview-*.wav
+          retention-days: 7
+      - name: Compile Android APK
+        working-directory: android
+        run: gradle --no-daemon assembleRelease lintRelease
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALEX-PRO-Mobile-2.3-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 7
