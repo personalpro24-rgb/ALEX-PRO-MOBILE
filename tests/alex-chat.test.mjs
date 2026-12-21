@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-let handle, status='ok', lastFinish, upstreamCalls=0, context;
+let handle, status='ok', lastFinish, upstreamCalls=0, context, maxTokens;
 const uid='12345678-1234-1234-1234-123456789abc';
 globalThis.Deno={env:{get:k=>({SUPABASE_URL:'https://test.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'server',SUPABASE_ANON_KEY:'public',GROQ_API_KEY:'groq'})[k]},serve:f=>handle=f};
 globalThis.fetch=async (input,opts={})=>{
@@ -12,7 +12,7 @@ globalThis.fetch=async (input,opts={})=>{
   if(u.includes('alex_chat_memory'))return Response.json([]);
   if(u.includes('alex_chat_turns'))return Response.json([{prompt:'прошлый вопрос',answer:'прошлый ответ'}]);
   if(u.endsWith('/chat/completions')){
-    upstreamCalls++;context=JSON.parse(opts.body).messages;
+    upstreamCalls++;context=JSON.parse(opts.body).messages;maxTokens=JSON.parse(opts.body).max_completion_tokens;
     return new Response('data: {"choices":[{"delta":{"content":"Привет"}}]}\n\ndata: [DONE]\n\n');
   }
   throw Error(u);
@@ -25,3 +25,5 @@ test('only active allowed models',async()=>assert.deepEqual(await (await call({a
 test('arbitrary model rejected',async()=>assert.equal((await call({...chat,model:'arbitrary'})).status,400));
 test('global rate limit prevents upstream request',async()=>{status='global_limit';assert.equal((await call(chat)).status,429);assert.equal(upstreamCalls,0);status='ok';});
 test('SSE text, server context and persisted completion',async()=>{const r=await call(chat);assert.equal(r.status,200);assert.match(await r.text(),/Привет[\s\S]*"done":true/);assert.equal(lastFinish.p_answer,'Привет');assert.equal(lastFinish.p_user,uid);assert.equal(context[1].content,'прошлый вопрос');});
+
+test("client output budget is clamped",async()=>{await (await call({...chat,max_tokens:256})).text();assert.equal(maxTokens,256);await (await call({...chat,max_tokens:900000})).text();assert.equal(maxTokens,4096);});
