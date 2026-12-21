@@ -127,7 +127,7 @@ private fun speechChunks(raw:String):List<String>{
         .replace(Regex("""(?m)^\s*[-*•]\s+"""),"")
         .replace(Regex("""(?m)^\s*#{1,6}\s*"""),"")
         .replace(Regex("""[*_\x60~]+"""),"")
-        .replace(Regex("""(?iu)(?:alex\s*pro|алекс\s*пр[оа])(?:\u0301)?"""),"Алекс Про́")
+        .replace(Regex("""(?iu)(?:alex\s*pro|алекс\s*пр[оа])(?:\u0301)?"""),"Алекс, ПРО́.")
         .replace(Regex("""[\n\r]+"""),". ")
         .replace(Regex("""([.!?])\s*\.+"""),"$1 ")
         .replace(Regex("""\s+""")," ").trim()
@@ -153,6 +153,44 @@ private fun speechChunks(raw:String):List<String>{
 @Composable private fun LocalAlex(){
     val context=LocalContext.current
     val scope=rememberCoroutineScope()
+    val updater=remember{AlexUpdater(context)}
+    val updatePrefs=remember{context.getSharedPreferences("alex_updates",Context.MODE_PRIVATE)}
+    var autoUpdate by remember{mutableStateOf(updatePrefs.getBoolean("auto",true))}
+    var updateBusy by remember{mutableStateOf(false)}
+    var updateProgress by remember{mutableIntStateOf(-1)}
+    var updateText by remember{mutableStateOf("")}
+    var updateFile by remember{mutableStateOf<java.io.File?>(null)}
+    var availableUpdate by remember{mutableStateOf<MobileUpdate?>(null)}
+    var updateDialog by remember{mutableStateOf(false)}
+    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.2.0"}
+    fun checkUpdates(manual:Boolean=false){
+        if(updateBusy)return
+        updateBusy=true
+        updateProgress=-1
+        updateText="Проверка обновлений…"
+        scope.launch{
+            try{
+                val u=updater.checkPublic()
+                availableUpdate=u
+                if(u==null){updateText="Установлена последняя версия";updateFile=null}
+                else{
+                    updateProgress=0
+                    updateText="Загрузка ALEX PRO "+u.version
+                    updateFile=updater.download(u){updateProgress=it}
+                    updateText="Обновление готово к установке"
+                    updateDialog=true
+                }
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){updateText=e.message?:"Не удалось проверить обновления";if(manual)updateDialog=true}
+            finally{updateBusy=false}
+        }
+    }
+    fun installUpdate(){
+        val file=updateFile ?: return
+        try{updater.install(context,file);updateDialog=false}
+        catch(e:Exception){updateText=e.message?:"Не удалось открыть установку";updateDialog=true}
+    }
+    LaunchedEffect(Unit){if(autoUpdate)checkUpdates()}
     val download=remember{ModelDownload(context)}
     val store=remember{History(context)}
     var chats by remember{mutableStateOf(store.read())}
@@ -382,12 +420,21 @@ private fun speechChunks(raw:String):List<String>{
                                 if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
                             }
                             item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{mode=m},{Text(m)},enabled=!generating)}}}
-                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 2.1.0\nСоздатель проекта: Юрий",color=sub)}
+                            item{
+                                Text("Обновления",fontWeight=FontWeight.SemiBold)
+                                Row(verticalAlignment=Alignment.CenterVertically){Text("Автоматически скачивать",Modifier.weight(1f));Switch(autoUpdate,{autoUpdate=it;updatePrefs.edit().putBoolean("auto",it).apply();if(it)checkUpdates()})}
+                                if(updateBusy&&updateProgress>=0){LinearProgressIndicator(progress={updateProgress/100f},modifier=Modifier.fillMaxWidth());Text("$updateProgress%")}
+                                if(updateText.isNotBlank())Text(updateText,color=sub,fontSize=13.sp)
+                                if(updateFile!=null)Button(onClick={installUpdate()},enabled=!updateBusy){Text("Установить обновление")}
+                                else OutlinedButton(onClick={checkUpdates(true)},enabled=!updateBusy){Text("Проверить обновления")}
+                            }
+                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO $appVersion\nСоздатель проекта: Юрий",color=sub)}
                         }
                     }
                 }
             }
         }
+        if(updateDialog)AlertDialog(onDismissRequest={updateDialog=false},title={Text(if(updateFile!=null)"Доступно обновление" else "Обновления")},text={Text(if(updateFile!=null)"ALEX PRO "+availableUpdate?.version+"\n"+updateText else updateText)},confirmButton={TextButton(onClick={if(updateFile!=null)installUpdate() else updateDialog=false}){Text(if(updateFile!=null)"Установить" else "OK")}},dismissButton={if(updateFile!=null)TextButton(onClick={updateDialog=false}){Text("Позже")}})
         if(showVoices)AlertDialog(onDismissRequest={stopSpeech();showVoices=false},title={Text("Выбор голоса")},text={
             LazyColumn(Modifier.heightIn(max=420.dp)){
                 item{Text("Прослушайте образцы. Они доступны без загрузки голосов.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
