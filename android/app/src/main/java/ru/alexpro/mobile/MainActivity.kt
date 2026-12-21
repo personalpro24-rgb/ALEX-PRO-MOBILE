@@ -46,9 +46,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -175,7 +172,7 @@ private fun speechChunks(raw:String):List<String>{
     var updateFile by remember{mutableStateOf<java.io.File?>(null)}
     var availableUpdate by remember{mutableStateOf<MobileUpdate?>(null)}
     var updateDialog by remember{mutableStateOf(false)}
-    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.5.0"}
+    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.8.0"}
     fun checkUpdates(manual:Boolean=false){
         if(updateBusy)return
         updateBusy=true
@@ -219,10 +216,7 @@ private fun speechChunks(raw:String):List<String>{
     var partial by remember{mutableStateOf("")}
     var input by remember{mutableStateOf("")}
     val cloudPrefs=remember{context.getSharedPreferences("alex_cloud",Context.MODE_PRIVATE)}
-    val keyStore=remember{GroqKeyStore(context)}
-    val groq=remember{GroqEngine()}
-    var hasKey by remember{mutableStateOf(keyStore.read()!=null)}
-    var keyInput by remember{mutableStateOf("")}
+    val groq=remember{GroqEngine(context)}
     var connection by remember{mutableStateOf("")}
     var checking by remember{mutableStateOf(false)}
     var provider by remember{mutableStateOf(cloudPrefs.getString("provider","Авто") ?: "Авто")}
@@ -231,16 +225,15 @@ private fun speechChunks(raw:String):List<String>{
     var showModels by remember{mutableStateOf(false)}
     var mode by remember{mutableStateOf(cloudPrefs.getString("speed","Авто") ?: "Авто")}
     val stopped=remember{AtomicBoolean(false)}
-    val canAnswer=when(provider){"Groq"->hasKey;"Локально"->ready;else->ready||hasKey}
+    val canAnswer=provider!="Локально" || ready
     fun chooseProvider(value:String){provider=value;cloudPrefs.edit().putString("provider",value).apply()}
     fun chooseMode(value:String){mode=value;cloudPrefs.edit().putString("speed",value).apply()}
     fun checkCloud(){
         if(checking || generating)return
-        val key=keyStore.read() ?: run{connection="Сначала сохраните API-ключ";return}
-        checking=true;connection="Проверяю Groq…"
+        checking=true;connection="Подключаюсь к ALEX PRO…"
         scope.launch{
             try{
-                models=withContext(Dispatchers.IO){groq.models(key)}
+                models=withContext(Dispatchers.IO){groq.models()}
                 if(selectedModel.isNotBlank()&&selectedModel !in models){selectedModel="";cloudPrefs.edit().remove("model").apply()}
                 connection="Подключено · моделей: ${models.size}"
             }catch(e:CancellationException){throw e}
@@ -328,21 +321,20 @@ private fun speechChunks(raw:String):List<String>{
         catch(e:Exception){status=e.message?:"Ошибка загрузки"}
         finally{downloading=false}
     }}
-    LaunchedEffect(provider){if(provider=="Локально"&&!ready)startDownload()}
+    LaunchedEffect(provider){if(provider=="Локально"&&!ready)startDownload() else if(provider!="Локально")checkCloud()}
     LaunchedEffect(ready){if(ready)withContext(Dispatchers.IO){runCatching{OfflineEngine.nativeWarm(download.model.absolutePath)}}}
     fun send(raw:String,aloud:Boolean=false,fromVoice:Boolean=false){
         val q=raw.trim();if(q.isEmpty()||generating||checking)return
-        if(!canAnswer){status="Добавьте ключ Groq в настройках или скачайте локальную модель";return}
-        if(provider=="Groq"&&!hasKey){status="Добавьте ключ Groq в настройках";return}
+        if(!canAnswer){status="Скачайте локальную модель";return}
+        if(provider!="Локально" && q.toByteArray(Charsets.UTF_8).size>12000){status="Сообщение слишком большое";return}
         stopSpeech();speechMessage=""
         if(chatId.isEmpty()||chats.none{it.id==chatId})newChat()
         val id=chatId;val history=chats.first{it.id==id}.entries
         val old=history.takeLast(if(fromVoice)2 else if(mode=="Умно")8 else 4)
         val route=provider;val requestedModel=selectedModel;val speed=mode
-        val key=if(route!="Локально")keyStore.read()else null
         val localReady=ready
         stopped.set(false)
-        append(id,Entry("user",q));input="";partial="";generating=true;status=if(key!=null)"Groq · думаю…" else "Локальная модель · думаю…"
+        append(id,Entry("user",q));input="";partial="";generating=true;status=if(route!="Локально")"Groq · думаю…" else "Локальная модель · думаю…"
         val prompt=buildString{
             append("<|im_start|>system\nТы ALEX PRO. Отвечай по-русски, точно и без повторов. "+(if(fromVoice)"Ответь сразу, максимум 2 коротких предложения, без списков. " else "Не добавляй лишние пункты. Заканчивай ответ полной фразой. ")+"<|im_end|>\n")
             old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(if(fromVoice)120 else 400).replace("<|","‹|")+"<|im_end|>\n")}
@@ -387,20 +379,16 @@ private fun speechChunks(raw:String):List<String>{
             }
             try{
                 var cloudDone=false
-                if(key!=null && route!="Локально"){
+                if(route!="Локально"){
                     try{
-                        val available=models.ifEmpty { withContext(Dispatchers.IO){groq.models(key)} }
+                        val available=models.ifEmpty { withContext(Dispatchers.IO){groq.models()} }
                         models=available
                         if(stopped.get())return@launch
                         val chosenModel=GroqEngine.choose(available,requestedModel,fromVoice||speed=="Быстро")
                         status="Groq · $chosenModel"
-                        val messages=JSONArray().put(JSONObject().put("role","system").put("content",
-                            "Ты ALEX PRO, полезный ассистент. Отвечай на русском языке, точно и без выдумок. Если не уверен, скажи об этом. "+if(fromVoice)"Ответь кратко, естественно для устного разговора." else "Используй понятное оформление и отвечай по существу."))
-                        history.takeLast(24).forEach{messages.put(JSONObject().put("role",it.role).put("content",it.text.take(3000)))}
-                        messages.put(JSONObject().put("role","user").put("content",q))
                         withContext(Dispatchers.IO){
                             val buffer=StringBuilder()
-                            groq.stream(key,chosenModel,messages,if(fromVoice)256 else if(speed=="Быстро")1024 else 2048,{stopped.get()}){delta->
+                            groq.stream(chosenModel,id,q,if(fromVoice)256 else if(speed=="Быстро")1024 else 2048,{stopped.get()}){delta->
                                 buffer.append(delta);publish(buffer.toString())
                             }
                         }
@@ -577,21 +565,12 @@ private fun speechChunks(raw:String):List<String>{
                                 Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
                                     listOf("Авто","Groq","Локально").forEach{v->FilterChip(provider==v,{chooseProvider(v)},{Text(v)},enabled=!generating&&!checking)}
                                 }
-                                Text("Авто использует Groq с вашим ключом, при сбое — скачанную локальную модель. Groq передаёт вопрос и недавний контекст на сервер.",color=sub,fontSize=12.sp)
-                                Text(if(hasKey)"API-ключ зашифрован и сохранён на телефоне" else "API-ключ Groq не добавлен",color=sub)
-                                OutlinedTextField(keyInput,{keyInput=it.take(256)},label={Text("API-ключ Groq")},placeholder={Text("gsk_…")},singleLine=true,visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password),modifier=Modifier.fillMaxWidth(),enabled=!generating&&!checking)
-                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                                    Button(onClick={
-                                        try{keyStore.save(keyInput.trim());keyInput="";hasKey=true;models=emptyList();chooseProvider("Авто");checkCloud()}
-                                        catch(e:Exception){connection="Не удалось сохранить ключ. Проверьте формат gsk_…"}
-                                    },enabled=keyInput.isNotBlank()&&!generating&&!checking){Text("Сохранить")}
-                                    OutlinedButton(onClick={checkCloud()},enabled=hasKey&&!checking&&!generating){Text("Проверить")}
-                                }
-                                if(hasKey)TextButton(onClick={keyStore.clear();hasKey=false;models=emptyList();connection="Ключ удалён";keyInput=""},enabled=!generating&&!checking){Text("Удалить ключ")}
+                                Text("Авто использует облачную модель ALEX PRO, при сбое — скачанную локальную модель. Облачные сообщения передаются Supabase и Groq.",color=sub,fontSize=12.sp)
+                                OutlinedButton(onClick={checkCloud()},enabled=!checking&&!generating&&provider!="Локально"){Text("Обновить модели")}
                                 if(checking)LinearProgressIndicator(Modifier.fillMaxWidth())
                                 if(connection.isNotBlank())Text(connection,color=sub,fontSize=13.sp)
                                 OutlinedButton(onClick={showModels=true},enabled=models.isNotEmpty()&&!checking&&!generating,modifier=Modifier.fillMaxWidth()){Text(if(selectedModel.isBlank())"Модель: автоматически" else selectedModel)}
-                                if(models.isEmpty()&&hasKey)Text("Нажмите «Проверить» для загрузки списка моделей.",color=sub,fontSize=12.sp)
+                                if(models.isEmpty()&&provider!="Локально")Text("Модели загружаются автоматически при подключении.",color=sub,fontSize=12.sp)
                                 Text("Автономная модель",fontWeight=FontWeight.SemiBold)
                                 if(ready)Text("Скачана · готова к работе",color=sub)
                                 else if(downloading){LinearProgressIndicator(progress={pct/100f},modifier=Modifier.fillMaxWidth());Text("$pct% · $status");TextButton(onClick={download.cancel();loadingJob?.cancel()}){Text("Приостановить")}}
@@ -692,3 +671,4 @@ private fun formattedAnswer(raw:String)=buildAnnotatedString{
     val tail=text.substring(pos)
     append(AnswerFormatting.plain(tail,trim=false))
 }
+
