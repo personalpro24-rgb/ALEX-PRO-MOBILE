@@ -143,7 +143,7 @@ Deno.serve(async (req:Request) => {
           console.warn("alex-chat groq rejected",response.status,model);
           await response.body?.cancel();
           // Retry only explicit rejections, not an ambiguous network failure.
-          if([400,404,429,503].includes(response.status))continue;
+          if([400,404,429,500,502,503,504].includes(response.status))continue;
           break;
         }
         const data=await response.json();
@@ -152,7 +152,8 @@ Deno.serve(async (req:Request) => {
         if(typeof content!=="string"||!content.trim()||bytes(content)>65536||
            !["stop","length"].includes(choice?.finish_reason)){
           console.warn("alex-chat invalid completion",model);
-          break;
+          // Provider gave a definite reply but no usable answer. Try the backup model once.
+          continue;
         }
         answer=content;
         break;
