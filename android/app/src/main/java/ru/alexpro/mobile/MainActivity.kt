@@ -9,9 +9,6 @@ import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.Voice
-import android.speech.tts.UtteranceProgressListener
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -130,7 +127,7 @@ private fun speechChunks(raw:String):List<String>{
         .replace(Regex("""(?m)^\s*[-*•]\s+"""),"")
         .replace(Regex("""(?m)^\s*#{1,6}\s*"""),"")
         .replace(Regex("""[*_\x60~]+"""),"")
-        .replace("ALEX PRO","Алекс Про",ignoreCase=true)
+        .replace(Regex("""(?iu)(?:alex\s*pro|алекс\s*пр[оа])(?:\u0301)?"""),"А́лекс, Про́")
         .replace(Regex("""[\n\r]+"""),". ")
         .replace(Regex("""([.!?])\s*\.+"""),"$1 ")
         .replace(Regex("""\s+""")," ").trim()
@@ -151,10 +148,6 @@ private fun speechChunks(raw:String):List<String>{
         start=end;end=iterator.next()
     }
     return chunks
-}
-private fun voiceLabel(v:Voice,index:Int):String {
-    val quality=if(v.quality>=Voice.QUALITY_HIGH)" · высокое качество" else ""
-    return "Голос ${index+1}$quality"
 }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun LocalAlex(){
@@ -180,83 +173,54 @@ private fun voiceLabel(v:Voice,index:Int):String {
     var listen by remember{mutableStateOf(false)}
     var voiceResult by remember{mutableStateOf("")}
     var recognizer by remember{mutableStateOf<SpeechRecognizer?>(null)}
-    var tts by remember{mutableStateOf<TextToSpeech?>(null)}
-    var ttsReady by remember{mutableStateOf(false)}
-    var voices by remember{mutableStateOf<List<Voice>>(emptyList())}
-    var selectedVoice by remember{mutableStateOf(voicePrefs.getString("voice","").orEmpty())}
+    val neural=remember{NeuralSpeech(context)}
+    var selectedVoice by remember{mutableStateOf(NeuralVoice.entries.firstOrNull{it.id==voicePrefs.getString("neural_voice","denis")}?:NeuralVoice.DENIS)}
     var showVoices by remember{mutableStateOf(false)}
-    var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("rate",.88f).coerceIn(.7f,1.15f))}
+    var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("neural_rate",1f).coerceIn(.75f,1.15f))}
     var speechMessage by remember{mutableStateOf("")}
     var speaking by remember{mutableStateOf(false)}
-    var speechSession by remember{mutableStateOf("")}
-    var ttsEpoch by remember{mutableIntStateOf(0)}
-    val voiceSettings=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){ttsEpoch++}
+    var voiceBusy by remember{mutableStateOf(false)}
+    var voiceJob by remember{mutableStateOf<Job?>(null)}
+    var installedVoices by remember{mutableStateOf(NeuralVoice.entries.filter{neural.ready(it)}.toSet())}
     val drawer=rememberDrawerState(DrawerValue.Closed)
     val entries=chats.firstOrNull{it.id==chatId}?.entries.orEmpty()
     val list=rememberLazyListState()
     fun persist(){store.save(chats)}
     fun newChat(){suggestions=promptIdeas.shuffled().take(4);val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
-    fun chooseVoice(v:Voice){
-        val engine=tts?:return
-        engine.stop();speaking=false;speechSession=""
-        if(engine.setVoice(v)==TextToSpeech.SUCCESS){
-            selectedVoice=v.name;voicePrefs.edit().putString("voice",v.name).putBoolean("voice_v19_selected",true).apply()
-            speechMessage=""
-        }else speechMessage="Этот голос недоступен. Выберите другой."
+    fun stopSpeech(){voiceJob?.cancel();speaking=false;voiceBusy=false}
+    fun chooseVoice(v:NeuralVoice){
+        stopSpeech();selectedVoice=v;voicePrefs.edit().putString("neural_voice",v.id).apply();speechMessage=""
     }
-    fun stopSpeech(){tts?.stop();speechSession="";speaking=false}
     fun speak(text:String){
         if(text.isBlank())return
-        val engine=tts
-        if(!ttsReady||engine==null||voices.none{it.name==selectedVoice}){speechMessage="Установите русский голос в настройках телефона.";return}
-        stopSpeech();speechMessage=""
-        engine.setSpeechRate(speechRate);engine.setPitch(1f)
+        stopSpeech()
+        val chosen=selectedVoice
         val chunks=speechChunks(text)
         if(chunks.isEmpty())return
-        val session=UUID.randomUUID().toString();speechSession=session;speaking=true
-        chunks.forEachIndexed{i,chunk->
-            val result=engine.speak(chunk,if(i==0)TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,null,"$session:$i:${chunks.lastIndex}")
-            if(result==TextToSpeech.ERROR){stopSpeech();speechMessage="Не удалось озвучить ответ. Попробуйте другой голос.";return}
-            if(i<chunks.lastIndex)engine.playSilentUtterance(if(chunk.endsWith(".")||chunk.endsWith("!")||chunk.endsWith("?"))110L else 50L,TextToSpeech.QUEUE_ADD,"pause:$session:$i")
+        voiceBusy=true;speaking=true;speechMessage="Подготовка речи…"
+        voiceJob=scope.launch{
+            try{
+                neural.speak(chosen,chunks,speechRate){p->scope.launch{if(voiceBusy)speechMessage=p}}
+                installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet()
+                speechMessage=""
+            }catch(e:CancellationException){throw e}
+            catch(e:Throwable){speechMessage=e.message?:"Не удалось озвучить ответ"}
+            finally{if(voiceJob==coroutineContext[Job]){voiceBusy=false;speaking=false}}
         }
     }
-    DisposableEffect(ttsEpoch){
-        var disposed=false
-        ttsReady=false;voices=emptyList();speaking=false;speechSession=""
-        val engine=TextToSpeech(context){code->scope.launch{
-            if(!disposed){
-                ttsReady=code==TextToSpeech.SUCCESS
-                if(ttsReady){
-                    val current=tts
-                    current?.language=Locale("ru","RU")
-                    voices=runCatching{current?.voices.orEmpty().filter{it.locale.language=="ru"&&!it.features.orEmpty().contains("notInstalled")}.sortedWith(compareByDescending<Voice>{it.quality}.thenBy{it.isNetworkConnectionRequired}.thenBy{it.name})}.getOrDefault(emptyList())
-                    val remembered=if(voicePrefs.getBoolean("voice_v19_selected",false))voices.firstOrNull{it.name==selectedVoice} else null
-                    val chosen=remembered?:voices.firstOrNull{!it.isNetworkConnectionRequired}
-                    if(chosen!=null&&current?.setVoice(chosen)==TextToSpeech.SUCCESS){
-                        selectedVoice=chosen.name
-                        voicePrefs.edit().putString("voice",chosen.name).putBoolean("voice_v19_selected",true).apply()
-                    }else if(chosen==null){selectedVoice=""}
-                    current?.setOnUtteranceProgressListener(object:UtteranceProgressListener(){
-                        override fun onStart(id:String?){}
-                        override fun onDone(id:String?){scope.launch{
-                            val fields=id.orEmpty().split(":")
-                            if(fields.size==3&&fields[0]==speechSession&&fields[1]==fields[2]){speaking=false;speechSession=""}
-                        }}
-                        @Deprecated("Android legacy callback")
-                        override fun onError(id:String?){scope.launch{
-                            if(!disposed&&speechSession.isNotBlank()&&id.orEmpty().startsWith("$speechSession:")){
-                                stopSpeech();speechMessage="Ошибка озвучивания. Проверьте интернет или выберите другой голос."
-                            }
-                        }}
-                    })
-                }else speechMessage="Голосовой движок недоступен."
-            }
-        }};tts=engine
-        onDispose{disposed=true;engine.stop();engine.shutdown()}
+    fun installVoice(){
+        stopSpeech()
+        val chosen=selectedVoice;voiceBusy=true;speechMessage="Загрузка голоса…"
+        voiceJob=scope.launch{
+            try{neural.download(chosen){p->scope.launch{if(voiceBusy)speechMessage=p}};installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet();speechMessage="Голос готов"}
+            catch(e:CancellationException){throw e}
+            catch(e:Throwable){speechMessage=e.message?:"Не удалось загрузить голос"}
+            finally{if(voiceJob==coroutineContext[Job])voiceBusy=false}
+        }
     }
     DisposableEffect(Unit){
-        onDispose{recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
+        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
     }
     fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
         try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
@@ -377,7 +341,7 @@ private fun voiceLabel(v:Voice,index:Int):String {
                                 Button(onClick={if(generating)OfflineEngine.nativeStop()else mic()},modifier=Modifier.size(76.dp),shape=CircleShape,colors=ButtonDefaults.buttonColors(containerColor=purple,contentColor=Color.White),contentPadding=PaddingValues(0.dp)){Text(if(generating||listen)"■" else "🎙",fontSize=27.sp)}
                                 FilledTonalIconButton(onClick={tab=2},modifier=Modifier.size(48.dp)){Text("⚙",fontSize=22.sp)}
                             }
-                            if(speaking)TextButton(onClick={stopSpeech()}){Text("Остановить озвучивание")} else if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
+                            if(voiceBusy)TextButton(onClick={stopSpeech();speechMessage="Остановлено"}){Text("Остановить озвучивание")} else if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
                             Spacer(Modifier.weight(.25f))
                         }
                     }else if(tab==0){
@@ -395,41 +359,37 @@ private fun voiceLabel(v:Voice,index:Int):String {
                             item{Row(verticalAlignment=Alignment.CenterVertically){Text("Озвучивать голосовые ответы",Modifier.weight(1f));Switch(voiceAuto,{voiceAuto=it;voicePrefs.edit().putBoolean("auto",it).apply()})}}
                             item{
                                 Text("Голос ALEX PRO",fontWeight=FontWeight.SemiBold)
-                                val index=voices.indexOfFirst{it.name==selectedVoice}
-                                if(voices.isNotEmpty()){
-                                    OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating){Text(if(index>=0)voiceLabel(voices[index],index)+"  ▾" else "Выбрать голос")}
-                                    if(index>=0&&voices[index].isNetworkConnectionRequired)Text("Для этого голоса нужен интернет. Текст передаётся службе озвучивания.",color=sub,fontSize=12.sp)
-                                    TextButton(onClick={if(speaking)stopSpeech()else speak(voiceSample)},enabled=index>=0&&!listen&&!generating){Text(if(speaking)"Остановить" else "Прослушать голос")}
-                                    Text("Скорость речи · ${(speechRate*100).roundToInt()}%",color=sub)
-                                    Slider(value=speechRate,onValueChange={speechRate=it;voicePrefs.edit().putFloat("rate",it).apply()},valueRange=.7f..1.15f,enabled=!speaking)
-                                    if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
-                                }else{
-                                    Text(if(!ttsReady)"Подготовка голосов…" else "Русские голоса недоступны на устройстве.",color=sub)
+                                OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating&&!voiceBusy){Text(selectedVoice.title+"  ▾")}
+                                if(selectedVoice !in installedVoices)Text("Первая загрузка голоса: около 63 МБ",color=sub,fontSize=13.sp)
+                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                    if(voiceBusy)TextButton(onClick={stopSpeech();speechMessage="Остановлено"}){Text("Остановить")}
+                                    else{
+                                        if(selectedVoice !in installedVoices)TextButton(onClick={installVoice()},enabled=!listen&&!generating){Text("Загрузить голос")}
+                                        TextButton(onClick={speak(voiceSample)},enabled=!listen&&!generating){Text("Прослушать")}
+                                    }
                                 }
-                                TextButton(onClick={runCatching{voiceSettings.launch(Intent("com.android.settings.TTS_SETTINGS"))}.onFailure{speechMessage="Откройте настройки синтеза речи телефона"}}){Text("Настройки голосов телефона")}
+                                Text("Скорость речи · ${(speechRate*100).roundToInt()}%",color=sub)
+                                Slider(value=speechRate,onValueChange={speechRate=it;voicePrefs.edit().putFloat("neural_rate",it).apply()},valueRange=.75f..1.15f,enabled=!voiceBusy)
+                                if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
                             }
                             item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{mode=m},{Text(m)},enabled=!generating)}}}
-                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 1.9.0\nСоздатель проекта: Юрий",color=sub)}
+                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 2.0.0\nСоздатель проекта: Юрий",color=sub)}
                         }
                     }
                 }
             }
         }
         if(showVoices)AlertDialog(onDismissRequest={showVoices=false},title={Text("Выбор голоса")},text={
-            LazyColumn(Modifier.heightIn(max=340.dp)){
-                item{Text("Голоса через интернет передают текст службе озвучивания.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
-                items(voices.size){i->val v=voices[i]
+            Column{
+                NeuralVoice.entries.forEach{v->
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        RadioButton(selected=v.name==selectedVoice,onClick={chooseVoice(v)})
-                        Column(Modifier.weight(1f)){
-                            Text(voiceLabel(v,i),fontSize=14.sp)
-                            Text(if(v.isNetworkConnectionRequired)"Через интернет" else "На телефоне",color=sub,fontSize=11.sp)
-                        }
-                        TextButton(onClick={chooseVoice(v);if(selectedVoice==v.name)speak(voiceSample)}){Text("▶",fontSize=17.sp)}
+                        RadioButton(selected=v==selectedVoice,onClick={chooseVoice(v);showVoices=false})
+                        Column(Modifier.weight(1f)){Text(v.title,fontSize=14.sp);Text(if(v in installedVoices)"Загружен" else "Загрузка около 63 МБ",color=sub,fontSize=12.sp)}
                     }
                 }
             }
         },confirmButton={TextButton(onClick={showVoices=false}){Text("Готово")}})
+
     }
 }
 @Composable private fun Bubble(m:Entry){
