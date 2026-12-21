@@ -10,6 +10,7 @@ import android.speech.RecognizerIntent
 import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -119,36 +120,60 @@ private class History(context:Context){
     var ready by remember{mutableStateOf(download.ready)}
     var downloading by remember{mutableStateOf(false)}
     var pct by remember{mutableIntStateOf(0)}
-    var status by remember{mutableStateOf(if(ready)"Модель готова · офлайн" else "Загрузите модель")}
+    var status by remember{mutableStateOf(if(ready)"" else "Подготовка приложения…")}
     var generating by remember{mutableStateOf(false)}
     var loadingJob by remember{mutableStateOf<Job?>(null)}
     var partial by remember{mutableStateOf("")}
     var input by remember{mutableStateOf("")}
     var mode by remember{mutableStateOf("Авто")}
-    var voiceAuto by remember{mutableStateOf(true)}
+    val voicePrefs=remember{context.getSharedPreferences("alex_voice",Context.MODE_PRIVATE)}
+    var voiceAuto by remember{mutableStateOf(voicePrefs.getBoolean("auto",true))}
     var listen by remember{mutableStateOf(false)}
     var voiceResult by remember{mutableStateOf("")}
     var recognizer by remember{mutableStateOf<SpeechRecognizer?>(null)}
     var tts by remember{mutableStateOf<TextToSpeech?>(null)}
     var ttsReady by remember{mutableStateOf(false)}
-    var showDelete by remember{mutableStateOf(false)}
+    var voices by remember{mutableStateOf<List<Voice>>(emptyList())}
+    var selectedVoice by remember{mutableStateOf(voicePrefs.getString("voice","").orEmpty())}
+    var showVoices by remember{mutableStateOf(false)}
     val drawer=rememberDrawerState(DrawerValue.Closed)
     val entries=chats.firstOrNull{it.id==chatId}?.entries.orEmpty()
     val list=rememberLazyListState()
     fun persist(){store.save(chats)}
     fun newChat(){val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
-    fun speak(text:String){if(text.isNotBlank()){val engine=tts;if(!ttsReady||engine==null){status="Голосовой движок пока недоступен";return};engine.speak(text.take(3500),TextToSpeech.QUEUE_FLUSH,null,"alex")}}
-    DisposableEffect(Unit){
-        val engine=TextToSpeech(context){code->ttsReady=code==TextToSpeech.SUCCESS;if(ttsReady)tts?.language=Locale("ru","RU")};tts=engine
-        onDispose{engine.stop();engine.shutdown();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
+    fun chooseVoice(v:Voice){
+        if(tts?.setVoice(v)==TextToSpeech.SUCCESS){selectedVoice=v.name;voicePrefs.edit().putString("voice",v.name).apply()}
     }
-    fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка модели…";loadingJob=scope.launch{
-        try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status="Модель готова · офлайн"}
+    fun speak(text:String){
+        if(text.isBlank())return
+        val engine=tts
+        if(!ttsReady||engine==null||voices.none{it.name==selectedVoice}){status="Установите русский голос в настройках телефона.";return}
+        if(engine.speak(text.take(3500),TextToSpeech.QUEUE_FLUSH,null,"alex")==TextToSpeech.ERROR)status="Не удалось озвучить ответ"
+    }
+    DisposableEffect(Unit){
+        var disposed=false
+        val engine=TextToSpeech(context){code->scope.launch{
+            if(!disposed){
+                ttsReady=code==TextToSpeech.SUCCESS
+                if(ttsReady){
+                    val current=tts
+                    current?.language=Locale("ru","RU")
+                    voices=runCatching{current?.voices.orEmpty().filter{it.locale.language=="ru"&&!it.isNetworkConnectionRequired&&!it.features.orEmpty().contains("notInstalled")}.sortedWith(compareByDescending<Voice>{it.quality}.thenBy{it.name})}.getOrDefault(emptyList())
+                    val chosen=voices.firstOrNull{it.name==selectedVoice}?:voices.firstOrNull{it.name==current?.voice?.name}?:voices.firstOrNull()
+                    if(chosen!=null)chooseVoice(chosen)
+                }
+            }
+        }};tts=engine
+        onDispose{disposed=true;engine.stop();engine.shutdown();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
+    }
+    fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
+        try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
         catch(e:CancellationException){status="Загрузка приостановлена"}
         catch(e:Exception){status=e.message?:"Ошибка загрузки"}
         finally{downloading=false}
     }}
+    LaunchedEffect(Unit){if(!ready)startDownload()}
     fun send(raw:String,aloud:Boolean=false){
         val q=raw.trim();if(q.isEmpty()||!ready||generating)return
         if(chatId.isEmpty()||chats.none{it.id==chatId})newChat()
@@ -165,8 +190,8 @@ private class History(context:Context){
                 OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,4),object:OfflineEngine.Output{
                     override fun onText(bytes:ByteArray){output=bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD');val snapshot=output;scope.launch{if(generating)partial=snapshot}}
                 })
-            }}catch(e:CancellationException){throw e}catch(e:Throwable){failed=true;status=e.message?:"Ошибка запуска модели"}
-            finally{if(output.isNotBlank()){append(id,Entry("assistant",output.trim()));if(aloud&&!failed)speak(output)};partial="";generating=false;if(!failed)status=if(output.isBlank())"Генерация остановлена" else "Модель готова · офлайн"}
+            }}catch(e:CancellationException){throw e}catch(e:Throwable){failed=true;status="Не удалось подготовить ответ. Попробуйте снова."}
+            finally{if(output.isNotBlank()){append(id,Entry("assistant",output.trim()));if(aloud&&!failed)speak(output)};partial="";generating=false;if(!failed)status=if(output.isBlank())"Генерация остановлена" else ""}
         }
     }
     fun stopVoice(){recognizer?.cancel();recognizer?.destroy();recognizer=null;listen=false}
@@ -175,7 +200,7 @@ private class History(context:Context){
         tts?.stop();voiceResult=""
         try{
             val onDevice=Build.VERSION.SDK_INT>=31&&SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
-            if(!onDevice){status="Офлайн-распознавание недоступно. Установите русскую речь в настройках телефона.";return}
+            if(!onDevice){status="Распознавание речи недоступно. Установите русский язык в настройках телефона.";return}
             val r=SpeechRecognizer.createOnDeviceSpeechRecognizer(context);recognizer=r;listen=true;status="Слушаю…"
             r.setRecognitionListener(object:RecognitionListener{
                 override fun onReadyForSpeech(params:Bundle?){}
@@ -204,10 +229,10 @@ private class History(context:Context){
             }
         }){
             Scaffold(containerColor=space,topBar={
-                TopAppBar(title={Column{Brand();Text(if(ready)"●  Автономный режим" else "Модель не загружена",color=if(ready)blue else sub,fontSize=12.sp)}},navigationIcon={TextButton(onClick={scope.launch{drawer.open()}}){Text("☰",fontSize=22.sp)}},colors=TopAppBarDefaults.topAppBarColors(containerColor=space))
+                TopAppBar(title={Brand()},navigationIcon={TextButton(onClick={scope.launch{drawer.open()}}){Text("☰",fontSize=22.sp)}},colors=TopAppBarDefaults.topAppBarColors(containerColor=space))
             },bottomBar={
                 Column(Modifier.navigationBarsPadding().imePadding()){
-                    if(tab==0){
+                    if(tab==0&&ready){
                         Row(Modifier.padding(horizontal=12.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically){
                             OutlinedTextField(input,{input=it.take(1800)},modifier=Modifier.weight(1f),placeholder={Text("Спроси ALEX PRO…")},maxLines=4,enabled=!generating,shape=RoundedCornerShape(24.dp))
                             Spacer(Modifier.width(8.dp))
@@ -223,14 +248,19 @@ private class History(context:Context){
                     if(!ready){
                         Column(Modifier.fillMaxWidth().padding(20.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Orb(downloading,Modifier.fillMaxWidth().height(220.dp))
-                            Text("ALEX PRO офлайн",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
-                            Text("Лёгкая модель Qwen 2.5 · 0.5B",color=sub,modifier=Modifier.padding(top=6.dp))
-                            Text("491 МБ · одна загрузка",color=sub)
+                            Text("ALEX PRO ONLINE",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
                             Spacer(Modifier.height(18.dp))
-                            if(downloading){LinearProgressIndicator(progress={pct/100f},modifier=Modifier.fillMaxWidth());Text("$pct% · $status");OutlinedButton(onClick={download.cancel();loadingJob?.cancel()}){Text("Приостановить")}}
-                            else{Button(onClick={startDownload()},modifier=Modifier.fillMaxWidth()){Text("Загрузить нейросеть")};Text(status,color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(top=8.dp))}
-                            Text("После загрузки компьютер и интернет для текста не нужны.",color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(top=12.dp))
-                            if(!downloading)TextButton(onClick={context.startActivity(Intent(context,RemoteActivity::class.java))}){Text("Режим компьютера")}
+                            if(downloading){
+                                Text("Первый запуск",fontWeight=FontWeight.SemiBold)
+                                Spacer(Modifier.height(12.dp))
+                                LinearProgressIndicator(progress={pct/100f},modifier=Modifier.fillMaxWidth())
+                                Text("$pct% · $status",color=sub,modifier=Modifier.padding(top=10.dp))
+                                Text("Однократная загрузка около 491 МБ",color=sub,textAlign=TextAlign.Center)
+                                OutlinedButton(onClick={download.cancel();loadingJob?.cancel()}){Text("Приостановить")}
+                            }else{
+                                Text(status,color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(top=8.dp))
+                                Button(onClick={startDownload()},modifier=Modifier.fillMaxWidth()){Text("Продолжить загрузку")}
+                            }
                         }
                     }else if(tab==1){
                         Column(Modifier.fillMaxSize().padding(horizontal=20.dp),horizontalAlignment=Alignment.CenterHorizontally){
@@ -250,7 +280,7 @@ private class History(context:Context){
                         }
                     }else if(tab==0){
                         LazyColumn(state=list,modifier=Modifier.weight(1f).fillMaxWidth(),contentPadding=PaddingValues(14.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-                            if(entries.isEmpty()&&partial.isBlank())item{Column(Modifier.fillMaxWidth().padding(top=28.dp),horizontalAlignment=Alignment.CenterHorizontally){Orb(false,Modifier.width(180.dp).height(160.dp));Text("Чем могу помочь?",fontSize=24.sp,fontWeight=FontWeight.Bold);Text("Текстовый диалог без интернета",color=sub)}}
+                            if(entries.isEmpty()&&partial.isBlank())item{Column(Modifier.fillMaxWidth().padding(top=28.dp),horizontalAlignment=Alignment.CenterHorizontally){Orb(false,Modifier.width(180.dp).height(160.dp));Text("Чем могу помочь?",fontSize=24.sp,fontWeight=FontWeight.Bold)}}
                             items(entries){m->Bubble(m)}
                             if(partial.isNotBlank())item{Bubble(Entry("assistant",partial))}
                             if(generating)item{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("Генерация…",color=sub)}}
@@ -260,18 +290,36 @@ private class History(context:Context){
                     }else{
                         LazyColumn(contentPadding=PaddingValues(18.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                             item{Text("Настройки",fontSize=25.sp,fontWeight=FontWeight.Bold)}
-                            item{Card(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp)){Text("Локальная модель",fontWeight=FontWeight.SemiBold);Text("Qwen2.5 0.5B · Q4_K_M · 491 МБ",color=sub);Text("Работает на устройстве",color=blue);TextButton(enabled=!generating,onClick={showDelete=true}){Text("Удалить модель")}}}}
-                            item{Row(verticalAlignment=Alignment.CenterVertically){Text("Озвучивать голосовые ответы",Modifier.weight(1f));Switch(voiceAuto,{voiceAuto=it})}}
+                            item{Row(verticalAlignment=Alignment.CenterVertically){Text("Озвучивать голосовые ответы",Modifier.weight(1f));Switch(voiceAuto,{voiceAuto=it;voicePrefs.edit().putBoolean("auto",it).apply()})}}
+                            item{
+                                Text("Голос ALEX PRO",fontWeight=FontWeight.SemiBold)
+                                val index=voices.indexOfFirst{it.name==selectedVoice}
+                                if(voices.isNotEmpty()){
+                                    OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating){Text(if(index>=0)"Голос ${index+1}  ▾" else "Выбрать голос")}
+                                    TextButton(onClick={speak("Привет! Я ALEX PRO. Чем могу помочь?")},enabled=index>=0&&!listen&&!generating){Text("Прослушать голос")}
+                                }else{
+                                    Text(if(!ttsReady)"Подготовка голосов…" else "Русские голоса недоступны на устройстве.",color=sub)
+                                }
+                                TextButton(onClick={runCatching{context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))}.onFailure{status="Откройте настройки синтеза речи телефона"}}){Text("Настройки голосов телефона")}
+                            }
                             item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{mode=m},{Text(m)},enabled=!generating)}}}
                             item{Button(onClick={context.startActivity(Intent(context,RemoteActivity::class.java))},enabled=!generating&&!listen,modifier=Modifier.fillMaxWidth()){Text("Подключиться к компьютеру")}}
-                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 1.7.0 · автономный режим\nСоздатель проекта: Юрий\nМодель Qwen2.5 · движок llama.cpp",color=sub)}
-                            item{Text("Голос использует установленное офлайн-распознавание и озвучку Android.",color=sub)}
+                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 1.8.0\nСоздатель проекта: Юрий",color=sub)}
                         }
                     }
                 }
             }
         }
-        if(showDelete)AlertDialog(onDismissRequest={showDelete=false},title={Text("Удалить нейросеть?")},text={Text("История чатов останется. Модель можно загрузить снова.")},confirmButton={TextButton(onClick={showDelete=false;scope.launch{withContext(Dispatchers.IO){OfflineEngine.nativeUnload();download.model.delete()};ready=download.ready;status="Модель удалена"}}){Text("Удалить")}},dismissButton={TextButton(onClick={showDelete=false}){Text("Отмена")}})
+        if(showVoices)AlertDialog(onDismissRequest={showVoices=false},title={Text("Выбор голоса")},text={
+            LazyColumn(Modifier.heightIn(max=320.dp)){
+                items(voices.size){i->val v=voices[i]
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        RadioButton(selected=v.name==selectedVoice,onClick={chooseVoice(v);showVoices=false})
+                        TextButton(onClick={chooseVoice(v);showVoices=false}){Text("Голос ${i+1}")}
+                    }
+                }
+            }
+        },confirmButton={TextButton(onClick={showVoices=false}){Text("Закрыть")}})
     }
 }
 @Composable private fun Bubble(m:Entry){
