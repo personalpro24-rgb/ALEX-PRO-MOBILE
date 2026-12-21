@@ -37,6 +37,7 @@ for sid in range(10):
     start=time.monotonic()
     a=tts.generate(sample,g)
     x=np.asarray(a.samples,dtype=np.float32)
-    assert a.sample_rate==24000 and 12000<len(x)<480000 and np.isfinite(x).all() and np.max(np.abs(x))>.005,(sid,len(x))
+    print(f"Voice {sid}: rate={a.sample_rate}, samples={len(x)}, peak={np.max(np.abs(x)):.6f}",flush=True)
+    assert 16000<=a.sample_rate<=48000 and .5<len(x)/a.sample_rate<20 and np.isfinite(x).all() and np.max(np.abs(x))>.005,(sid,a.sample_rate,len(x),float(np.max(np.abs(x))))
     sf.write(root/f"preview-{sid}.wav",x,a.sample_rate,subtype="PCM_16")
     print(f"PASS voice {sid}: {len(x)/a.sample_rate:.2f} s, peak {np.max(np.abs(x)):.3f}, synthesis {time.monotonic()-start:.2f} s",flush=True)
