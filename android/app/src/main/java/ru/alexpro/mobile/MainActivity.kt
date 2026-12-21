@@ -79,7 +79,8 @@ private class History(context:Context){
             LocalThread(t.getString("id"),t.getString("title"),(0 until e.length()).map{j->val m=e.getJSONObject(j);Entry(m.getString("role"),m.getString("text"))})
         }
     }.getOrDefault(emptyList())
-    fun save(all:List<LocalThread>){val a=JSONArray();all.forEach{t->val es=JSONArray();t.entries.forEach{es.put(JSONObject().put("role",it.role).put("text",it.text))};a.put(JSONObject().put("id",t.id).put("title",t.title).put("entries",es))};prefs.edit().putString("chats",a.toString()).apply()}
+    fun pending(): Set<String> = prefs.getStringSet("pending_deletes",emptySet()).orEmpty().toSet()
+    fun save(all:List<LocalThread>,pending:Set<String> = pending()){val a=JSONArray();all.forEach{t->val es=JSONArray();t.entries.forEach{es.put(JSONObject().put("role",it.role).put("text",it.text))};a.put(JSONObject().put("id",t.id).put("title",t.title).put("entries",es))};prefs.edit().putString("chats",a.toString()).putStringSet("pending_deletes",pending.toSet()).apply()}
 }
 @Composable private fun Brand(){
     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
@@ -249,7 +250,8 @@ private fun speechChunks(raw:String):List<String>{
     var selectedVoice by remember{mutableStateOf(NeuralVoice.fromId(voicePrefs.getString("supertonic_voice","m1")))}
     var deleteTarget by remember{mutableStateOf<LocalThread?>(null)}
     var deleteAll by remember{mutableStateOf(false)}
-    var deleting by remember{mutableStateOf(false)}
+    var pendingDeletes by remember{mutableStateOf(store.pending())}
+    var deleteStatus by remember{mutableStateOf("")}
     var showPrivacy by remember{mutableStateOf(false)}
     var showVoices by remember{mutableStateOf(false)}
     val speechRate=1f
@@ -261,19 +263,29 @@ private fun speechChunks(raw:String):List<String>{
     val drawer=rememberDrawerState(DrawerValue.Closed)
     val entries=chats.firstOrNull{it.id==chatId}?.entries.orEmpty()
     val list=rememberLazyListState()
-    fun persist(){store.save(chats)}
+    fun persist(){store.save(chats,pendingDeletes)}
     fun newChat(){nextSuggestions();val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun deleteChats(target:LocalThread?){
-        if(deleting)return
-        deleting=true
-        scope.launch{
-            try{
-                withContext(Dispatchers.IO){groq.deleteChats(target?.id)}
-                chats=if(target==null)emptyList() else chats.filterNot{it.id==target.id}
-                if(target==null||chatId==target.id)chatId=""
-                persist();status="";deleteTarget=null;deleteAll=false
-            }catch(e:Exception){status=e.message?:"Не удалось удалить чат"}
-            finally{deleting=false}
+        if(generating||listen)return
+        // Save the tombstone together with local history, before any network call.
+        pendingDeletes=if(target==null) pendingDeletes+("*"+UUID.randomUUID().toString()) else pendingDeletes+target.id
+        chats=if(target==null)emptyList() else chats.filterNot{it.id==target.id}
+        if(target==null||chatId==target.id){chatId="";partial="";input=""}
+        persist()
+        deleteTarget=null;deleteAll=false
+        deleteStatus="Удалено на устройстве. Синхронизация…"
+    }
+    LaunchedEffect(activeScreen){
+        while(activeScreen){
+            if(!generating&&pendingDeletes.isNotEmpty()){
+                val item=pendingDeletes.firstOrNull{it.startsWith("*")} ?: pendingDeletes.first()
+                try{
+                    withContext(Dispatchers.IO){groq.deleteChats(if(item.startsWith("*"))null else item)}
+                    pendingDeletes=pendingDeletes-item;persist()
+                    deleteStatus=if(pendingDeletes.isEmpty())"История удалена с сервера" else "Синхронизация удаления…"
+                }catch(e:CancellationException){throw e}
+                catch(e:Exception){deleteStatus="Удалено на устройстве. Сервер: "+GroqEngine.describe(e)+". Повторим автоматически.";delay(15000)}
+            }else delay(1000)
         }
     }
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
@@ -324,6 +336,7 @@ private fun speechChunks(raw:String):List<String>{
     }
     fun send(raw:String,aloud:Boolean=false,fromVoice:Boolean=false){
         val q=raw.trim();if(q.isEmpty()||generating)return
+        if(pendingDeletes.any{it.startsWith("*")}){status="Ожидается удаление всех чатов с сервера. Попробуйте чуть позже";return}
         if(q.toByteArray(Charsets.UTF_8).size>12000){status="Сообщение слишком большое";return}
         stopSpeech();speechMessage=""
         if(chatId.isEmpty()||chats.none{it.id==chatId})newChat()
@@ -376,7 +389,7 @@ private fun speechChunks(raw:String):List<String>{
                 }
                 if(!stopped.get()&&output.isBlank())error("Сервис вернул пустой ответ")
             }catch(e:CancellationException){throw e}
-            catch(e:Throwable){if(!stopped.get()){failed=true;status=if(e is java.io.IOException)"Соединение прервано. Повторите запрос." else e.message ?: "Не удалось подготовить ответ"}}
+            catch(e:Throwable){if(!stopped.get()){failed=true;status=GroqEngine.describe(e)}}
             finally{
                 if(!failed&&!stopped.get()){if(stream==null)output=AnswerFormatting.finish(output);flush(true)}
                 stream?.close()
@@ -448,7 +461,8 @@ private fun speechChunks(raw:String):List<String>{
             ModalDrawerSheet(drawerContainerColor=surface){
                 Row(Modifier.padding(20.dp)){Brand()}
                 Button(onClick={newChat();tab=0;scope.launch{drawer.close()}},enabled=!generating&&!listen,modifier=Modifier.padding(14.dp)){Text("+ Новый чат")}
-                LazyColumn(Modifier.weight(1f)){items(chats){c->Row(verticalAlignment=Alignment.CenterVertically){NavigationDrawerItem(label={Text(c.title,maxLines=2)},selected=c.id==chatId,onClick={if(!generating&&!listen){chatId=c.id;tab=0;scope.launch{drawer.close()}}},modifier=Modifier.weight(1f));IconButton(onClick={deleteTarget=c},enabled=!generating&&!deleting){Text("✕")}}}}
+                LazyColumn(Modifier.weight(1f)){items(chats){c->Row(verticalAlignment=Alignment.CenterVertically){NavigationDrawerItem(label={Text(c.title,maxLines=2)},selected=c.id==chatId,onClick={if(!generating&&!listen){chatId=c.id;tab=0;scope.launch{drawer.close()}}},modifier=Modifier.weight(1f));IconButton(onClick={deleteTarget=c},enabled=!generating&&!listen){Text("✕")}}}}
+                if(deleteStatus.isNotBlank())Text(deleteStatus,color=sub,fontSize=12.sp,modifier=Modifier.padding(14.dp))
                 TextButton(onClick={tab=2;scope.launch{drawer.close()}}){Text("Настройки")}
             }
         }){
@@ -531,7 +545,7 @@ private fun speechChunks(raw:String):List<String>{
                                 if(updateFile!=null)Button(onClick={installUpdate()},enabled=!updateBusy){Text("Установить обновление")}
                                 else OutlinedButton(onClick={checkUpdates(true)},enabled=!updateBusy){Text("Проверить обновления")}
                             }
-                            item{TextButton(onClick={deleteAll=true},enabled=chats.isNotEmpty()&&!generating&&!deleting){Text("Удалить все чаты")}}
+                            item{if(deleteStatus.isNotBlank())Text(deleteStatus,color=sub,fontSize=12.sp);TextButton(onClick={deleteAll=true},enabled=chats.isNotEmpty()&&!generating&&!listen){Text("Удалить все чаты")}}
                             item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO $appVersion",color=sub);TextButton(onClick={context.startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://t.me/the_real_aleksandrovich")))}){Text("Создатель: Юрий · AlexProApps")};TextButton(onClick={showPrivacy=true}){Text("Конфиденциальность")}}
                         }
                     }
@@ -539,7 +553,8 @@ private fun speechChunks(raw:String):List<String>{
             }
         }
         if(updateDialog)AlertDialog(onDismissRequest={updateDialog=false},title={Text(if(updateFile!=null)"Доступно обновление" else "Обновления")},text={Text(if(updateFile!=null)"ALEX PRO "+availableUpdate?.version+"\n"+updateText else updateText)},confirmButton={TextButton(onClick={if(updateFile!=null)installUpdate() else updateDialog=false}){Text(if(updateFile!=null)"Установить" else "OK")}},dismissButton={if(updateFile!=null)TextButton(onClick={updateDialog=false}){Text("Позже")}})
-        if(deleteTarget!=null||deleteAll)AlertDialog(onDismissRequest={if(!deleting){deleteTarget=null;deleteAll=false}},title={Text(if(deleteAll)"Удалить все чаты?" else "Удалить чат?")},text={Text("История будет удалена с устройства и сервера без возможности восстановления.")},confirmButton={TextButton(onClick={deleteChats(if(deleteAll)null else deleteTarget)},enabled=!deleting){Text("Удалить")}},dismissButton={TextButton(onClick={deleteTarget=null;deleteAll=false},enabled=!deleting){Text("Отмена")}})
+        if(deleteTarget!=null||deleteAll)AlertDialog(onDismissRequest={deleteTarget=null;deleteAll=false},title={Text(if(deleteAll)"Удалить все чаты?" else "Удалить чат?")},text={Text("История сразу исчезнет с устройства. Если сервер недоступен, удаление будет повторено автоматически.")},confirmButton={TextButton(onClick={deleteChats(if(deleteAll)null else deleteTarget)},colors=ButtonDefaults.textButtonColors(contentColor=Color(0xFFFF7777))){Text("Удалить")}},dismissButton={TextButton(onClick={deleteTarget=null;deleteAll=false},colors=ButtonDefaults.textButtonColors(contentColor=blue)){Text("Отмена")}})
+
         if(showPrivacy)AlertDialog(onDismissRequest={showPrivacy=false},title={Text("Конфиденциальность")},text={
             Text("Для ответа требуется интернет. Сообщения и контекст передаются облачному серверу Supabase и поставщику языковых моделей Groq. Сервер использует анонимную учётную запись и сохраняет контекст диалогов; история и настройки также сохраняются на устройстве. Не отправляйте пароли и другие чувствительные данные. Распознавание речи и озвучивание выполняются на устройстве; для подготовки голоса могут скачиваться файлы. Ключ доступа к языковым моделям хранится только на сервере.")
         },confirmButton={TextButton(onClick={showPrivacy=false}){Text("Закрыть")}})
