@@ -42,6 +42,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -168,7 +171,7 @@ private fun speechChunks(raw:String):List<String>{
     var updateFile by remember{mutableStateOf<java.io.File?>(null)}
     var availableUpdate by remember{mutableStateOf<MobileUpdate?>(null)}
     var updateDialog by remember{mutableStateOf(false)}
-    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.4.0"}
+    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.5.0"}
     fun checkUpdates(manual:Boolean=false){
         if(updateBusy)return
         updateBusy=true
@@ -225,6 +228,10 @@ private fun speechChunks(raw:String):List<String>{
     var voiceResult by remember{mutableStateOf("")}
     var recognizer by remember{mutableStateOf<SpeechRecognizer?>(null)}
     val neural=remember{NeuralSpeech(context)}
+    val fastSpeech=remember{FastRussianSpeech(context)}
+    var fastVoice by remember{mutableStateOf(voicePrefs.getBoolean("fast_voice",true))}
+    var fastAvailable by remember{mutableStateOf(false)}
+    LaunchedEffect(fastVoice,tab){if(fastVoice&&(tab==1||tab==0))fastAvailable=fastSpeech.prepare()}
     var selectedVoice by remember{mutableStateOf(NeuralVoice.entries.firstOrNull{it.id==voicePrefs.getString("supertonic_voice","m1")}?:NeuralVoice.M1)}
     var showVoices by remember{mutableStateOf(false)}
     var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("neural_rate",1f).coerceIn(.75f,1.15f))}
@@ -239,9 +246,9 @@ private fun speechChunks(raw:String):List<String>{
     fun persist(){store.save(chats)}
     fun newChat(){suggestions=promptIdeas.shuffled().take(4);val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
-    fun stopSpeech(){speechEpoch++;voiceJob?.cancel();voiceJob=null;speaking=false;voiceBusy=false;playingText=null}
+    fun stopSpeech(){speechEpoch++;voiceJob?.cancel();voiceJob=null;fastSpeech.stop();speaking=false;voiceBusy=false;playingText=null}
     fun chooseVoice(v:NeuralVoice){
-        stopSpeech();selectedVoice=v;voicePrefs.edit().putString("supertonic_voice",v.id).apply();speechMessage=""
+        stopSpeech();selectedVoice=v;fastVoice=false;voicePrefs.edit().putString("supertonic_voice",v.id).putBoolean("fast_voice",false).apply();speechMessage=""
     }
     fun speak(text:String){
         if(text.isBlank())return
@@ -253,7 +260,10 @@ private fun speechChunks(raw:String):List<String>{
         val epoch=speechEpoch
         voiceJob=scope.launch{
             try{
-                neural.speak(chosen,chunks,speechRate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
+                if(fastVoice&&fastSpeech.prepare()){
+                    val q=Channel<String>(Channel.UNLIMITED);chunks.forEach{q.trySend(it)};q.close()
+                    fastSpeech.speak(q,speechRate){if(speechEpoch==epoch){speaking=true;speechMessage="Говорю…"}}
+                }else neural.speak(chosen,chunks,speechRate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
                 installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet()
                 speechMessage=""
             }catch(e:CancellationException){throw e}
@@ -282,7 +292,7 @@ private fun speechChunks(raw:String):List<String>{
         }
     }
     DisposableEffect(Unit){
-        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
+        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel();fastSpeech.close();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
     }
     fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
         try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
@@ -291,6 +301,7 @@ private fun speechChunks(raw:String):List<String>{
         finally{downloading=false}
     }}
     LaunchedEffect(Unit){if(!ready)startDownload()}
+    LaunchedEffect(ready){if(ready)withContext(Dispatchers.IO){runCatching{OfflineEngine.nativeWarm(download.model.absolutePath)}}}
     fun send(raw:String,aloud:Boolean=false,fromVoice:Boolean=false){
         val q=raw.trim();if(q.isEmpty()||!ready||generating)return
         stopSpeech();speechMessage=""
@@ -298,8 +309,8 @@ private fun speechChunks(raw:String):List<String>{
         val id=chatId;val old=chats.first{it.id==id}.entries.takeLast(if(fromVoice)2 else if(mode=="Умно")8 else 4)
         append(id,Entry("user",q));input="";partial="";generating=true;status="ALEX PRO думает…"
         val prompt=buildString{
-            append("<|im_start|>system\nТы ALEX PRO, полезный ИИ-помощник. Отвечай на русском, ясно и без повторов. Если не знаешь ответ, скажи об этом. "+(if(fromVoice)"Это голосовой разговор. Сразу дай короткий прямой ответ в одном или двух предложениях. Только русский язык, без иероглифов, без списков. " else "")+"<|im_end|>\n")
-            old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(if(fromVoice)180 else 400).replace("<|","‹|")+"<|im_end|>\n")}
+            append("<|im_start|>system\nТы ALEX PRO. Отвечай по-русски, точно и без повторов. "+(if(fromVoice)"Ответь сразу, максимум 2 коротких предложения, без списков. " else "Не добавляй лишние пункты. Заканчивай ответ полной фразой. ")+"<|im_end|>\n")
+            old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(if(fromVoice)120 else 400).replace("<|","‹|")+"<|im_end|>\n")}
             append("<|im_start|>user\n"+q.take(1800).replace("<|","‹|")+"<|im_end|>\n<|im_start|>assistant\n")
         }
         val stream=if(aloud)Channel<String>(Channel.UNLIMITED) else null
@@ -310,7 +321,8 @@ private fun speechChunks(raw:String):List<String>{
             voiceBusy=true;speechMessage="Подготовка речи…"
             voiceJob=scope.launch{
                 try{
-                    neural.speakStream(chosen,stream,rate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
+                    if(fastVoice&&fastSpeech.prepare())fastSpeech.speak(stream,rate){if(speechEpoch==epoch){speaking=true;speechMessage="Говорю…"}}
+                    else neural.speakStream(chosen,stream,rate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
                     installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet()
                     if(speechEpoch==epoch)speechMessage=""
                 }catch(e:CancellationException){throw e}
@@ -326,15 +338,15 @@ private fun speechChunks(raw:String):List<String>{
                 val rest=output.substring(emitted)
                 // Never split a decimal number. Prefer a finished sentence, or a long clause.
                 val boundary=if(final)rest.length else Regex("""[!?。]|[.](?=\s|$)""").findAll(rest)
-                    .firstOrNull{it.range.last>=18 && it.range.last<rest.length-1}?.range?.last?.plus(1)
-                    ?: if(rest.length>=100)rest.lastIndexOf(' ',90).takeIf{it>45}?:0 else 0
+                    .firstOrNull{it.range.last>=6 && it.range.last<rest.length-1}?.range?.last?.plus(1)
+                    ?: if(rest.length>=55)rest.lastIndexOf(' ',48).takeIf{it>22}?:0 else 0
                 if(boundary>0){
                     emitted+=boundary
                     speechChunks(rest.take(boundary)).forEach{stream.trySend(it)}
                 }
             }
             try{withContext(Dispatchers.IO){
-                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(mode=="Умно")128 else 80 else when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud)3 else 4),object:OfflineEngine.Output{
+                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(mode=="Умно")96 else 64 else when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud&&!fastVoice)3 else 4),object:OfflineEngine.Output{
                     override fun onText(bytes:ByteArray){
                         output=bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD')
                         flush(false)
@@ -343,9 +355,10 @@ private fun speechChunks(raw:String):List<String>{
                 })
             }}catch(e:CancellationException){throw e}catch(e:Throwable){failed=true;status="Не удалось подготовить ответ. Попробуйте снова."}
             finally{
-                if(!failed)flush(true)
+                if(!failed){if(stream==null)output=AnswerFormatting.finish(output);flush(true)}
                 stream?.close()
-                if(output.isNotBlank())append(id,Entry("assistant",output.trim()))
+                val completed=AnswerFormatting.finish(output)
+                if(completed.isNotBlank())append(id,Entry("assistant",completed))
                 partial="";generating=false
                 if(!failed)status=if(output.isBlank())"Генерация остановлена" else ""
                 else conversation=false
@@ -482,7 +495,7 @@ private fun speechChunks(raw:String):List<String>{
                         LazyColumn(state=list,modifier=Modifier.weight(1f).fillMaxWidth(),contentPadding=PaddingValues(14.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                             if(entries.isEmpty()&&partial.isBlank())item{Column(Modifier.fillMaxWidth().padding(top=28.dp),horizontalAlignment=Alignment.CenterHorizontally){Orb(false,Modifier.width(180.dp).height(160.dp));Text("Чем могу помочь?",fontSize=24.sp,fontWeight=FontWeight.Bold)}}
                             items(entries){m->Bubble(m,onSpeak={if(playingText==m.text&&voiceBusy){stopSpeech();speechMessage="Остановлено"}else speak(m.text)},active=playingText==m.text&&voiceBusy,actionsEnabled=!listen&&!generating)}
-                            if(partial.isNotBlank())item{Bubble(Entry("assistant",partial))}
+                            if(partial.isNotBlank())item{Bubble(Entry("assistant",partial),isPartial=true)}
                             if(generating)item{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("Генерация…",color=sub)}}
                         }
                         Row(Modifier.padding(horizontal=14.dp),verticalAlignment=Alignment.CenterVertically){Text(if(listen&&dictate)status else if(speechMessage.isNotBlank())speechMessage else status,color=sub,fontSize=12.sp,modifier=Modifier.weight(1f));TextButton(onClick={tab=1}){Text("Голос")}}
@@ -492,6 +505,7 @@ private fun speechChunks(raw:String):List<String>{
                             item{Text("Настройки",fontSize=25.sp,fontWeight=FontWeight.Bold)}
                             item{Row(verticalAlignment=Alignment.CenterVertically){Text("Озвучивать голосовые ответы",Modifier.weight(1f));Switch(voiceAuto,{voiceAuto=it;voicePrefs.edit().putBoolean("auto",it).apply()})}}
                             item{
+                                Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Быстрая озвучка",fontWeight=FontWeight.SemiBold);Text(if(fastVoice&&fastAvailable)"Русский голос телефона" else if(fastVoice)"Если русского голоса нет, используется нейроголос" else "Выбранный нейроголос ALEX PRO",color=sub,fontSize=12.sp)};Switch(checked=fastVoice,onCheckedChange={stopSpeech();fastVoice=it;voicePrefs.edit().putBoolean("fast_voice",it).apply();if(it)scope.launch{fastAvailable=fastSpeech.prepare()}},enabled=!generating&&!listen)}
                                 Text("Голос ALEX PRO",fontWeight=FontWeight.SemiBold)
                                 OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating&&!voiceBusy){Text(selectedVoice.title+"  ▾")}
                                 if(selectedVoice !in installedVoices)Text("Общий речевой движок: около 145 МБ один раз. Используется только выбранный голос.",color=sub,fontSize=13.sp)
@@ -537,21 +551,21 @@ private fun speechChunks(raw:String):List<String>{
 
     }
 }
-@Composable private fun Bubble(m:Entry,onSpeak:(()->Unit)?=null,active:Boolean=false,actionsEnabled:Boolean=true){
+@Composable private fun Bubble(m:Entry,onSpeak:(()->Unit)?=null,active:Boolean=false,actionsEnabled:Boolean=true,isPartial:Boolean=false){
     val context=LocalContext.current
     val own=m.role=="user"
     Column(Modifier.fillMaxWidth(),horizontalAlignment=if(own)Alignment.End else Alignment.Start){
         Surface(shape=RoundedCornerShape(18.dp),color=if(own)Color(0xFF192F56) else surface,modifier=Modifier.fillMaxWidth(if(own).85f else .97f).border(1.dp,if(own)blue.copy(alpha=.25f)else purple.copy(alpha=.13f),RoundedCornerShape(18.dp))){
-            Column(Modifier.padding(14.dp)){Text(if(own)"Вы" else "ALEX PRO",color=if(own)sub else blue,fontSize=12.sp,fontWeight=FontWeight.Medium);Spacer(Modifier.height(6.dp));SelectionContainer{Text(m.text,color=Color.White,fontSize=16.sp,lineHeight=24.sp)}
+            Column(Modifier.padding(14.dp)){Text(if(own)"Вы" else "ALEX PRO",color=if(own)sub else blue,fontSize=12.sp,fontWeight=FontWeight.Medium);Spacer(Modifier.height(6.dp));SelectionContainer{Text(if(own)buildAnnotatedString{append(m.text)}else formattedAnswer(if(isPartial)m.text else AnswerFormatting.finish(m.text)),color=Color.White,fontSize=16.sp,lineHeight=24.sp)}
                 if(!own&&onSpeak!=null){
                     Spacer(Modifier.height(6.dp))
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
                         TextButton(onClick={
-                            (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("ALEX PRO",m.text))
+                            (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("ALEX PRO",AnswerFormatting.plain(AnswerFormatting.finish(m.text))))
                             if(Build.VERSION.SDK_INT<33)Toast.makeText(context,"Ответ скопирован",Toast.LENGTH_SHORT).show()
                         },contentPadding=PaddingValues(horizontal=4.dp)){Text("Копировать",fontSize=12.sp)}
                         TextButton(onClick={
-                            val intent=Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,m.text)
+                            val intent=Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,AnswerFormatting.plain(AnswerFormatting.finish(m.text)))
                             context.startActivity(Intent.createChooser(intent,"Поделиться ответом"))
                         },contentPadding=PaddingValues(horizontal=4.dp)){Text("Поделиться",fontSize=12.sp)}
                         TextButton(onClick=onSpeak,enabled=actionsEnabled,contentPadding=PaddingValues(horizontal=4.dp)){Text(if(active)"Стоп" else "Слушать",fontSize=12.sp)}
@@ -560,4 +574,17 @@ private fun speechChunks(raw:String):List<String>{
             }
         }
     }
+}
+
+private fun formattedAnswer(raw:String)=buildAnnotatedString{
+    val text=raw
+    val markup=Regex("""\*\*(.+?)\*\*|__(.+?)__""",RegexOption.DOT_MATCHES_ALL)
+    var pos=0
+    for(match in markup.findAll(text)){
+        append(AnswerFormatting.plain(text.substring(pos,match.range.first),trim=false))
+        withStyle(SpanStyle(fontWeight=FontWeight.Bold)){append(AnswerFormatting.plain(match.groupValues[1].ifBlank{match.groupValues[2]}))}
+        pos=match.range.last+1
+    }
+    val tail=text.substring(pos)
+    append(AnswerFormatting.plain(tail,trim=false))
 }

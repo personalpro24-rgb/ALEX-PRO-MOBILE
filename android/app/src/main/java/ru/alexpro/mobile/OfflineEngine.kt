@@ -16,6 +16,7 @@ object OfflineEngine {
     init { System.loadLibrary("alexlocal") }
     interface Output { fun onText(bytes:ByteArray) }
     external fun nativeGenerate(path:String,prompt:ByteArray,maxTokens:Int,threads:Int,callback:Output)
+    external fun nativeWarm(path:String)
     external fun nativeStop()
     external fun nativeUnload()
 }

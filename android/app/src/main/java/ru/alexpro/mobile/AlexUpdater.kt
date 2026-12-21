@@ -64,7 +64,7 @@ class AlexUpdater(private val context: Context) {
         val request = Request.Builder().url("$root/latest/download/version.json")
             .header("Cache-Control", "no-cache").build()
         client.newCall(request).execute().use { r ->
-            if (r.code == 404) return@withContext null
+            if (r.code == 404) error("Релиз обновления не опубликован или недоступен")
             check(r.isSuccessful) {"Проверка обновлений: HTTP ${r.code}"}
             val manifest=JSONObject(r.body?.string() ?: error("Пустой ответ"))
             val code=manifest.getLong("code")

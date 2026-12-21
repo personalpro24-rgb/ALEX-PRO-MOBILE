@@ -2,7 +2,7 @@ name: Build ALEX PRO Offline
 on:
   workflow_dispatch:
   push:
-    branches: [android-public-2.4]
+    branches: [android-public-2.5]
 permissions:
   contents: read
 jobs:
@@ -51,6 +51,6 @@ jobs:
       - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-2.4-unsigned
+          name: ALEX-PRO-Mobile-2.5-unsigned
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 7

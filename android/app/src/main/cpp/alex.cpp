@@ -16,6 +16,20 @@ static void fail(JNIEnv *e,const char *msg){
     if(!e->ExceptionCheck())e->ThrowNew(e->FindClass("java/lang/IllegalStateException"),msg);
 }
 static std::string str(JNIEnv *e,jstring v){const char *p=e->GetStringUTFChars(v,nullptr);std::string r=p?p:"";if(p)e->ReleaseStringUTFChars(v,p);return r;}
+static void warm_model(const std::string &name){
+    if(!initialized){llama_backend_init();initialized=true;}
+    if(!model || loaded!=name){
+        if(model)llama_model_free(model);model=nullptr;loaded.clear();
+        auto mp=llama_model_default_params();mp.n_gpu_layers=0;mp.use_mmap=true;
+        model=llama_model_load_from_file(name.c_str(),mp);
+        if(!model)throw std::runtime_error("Не удалось открыть модель");
+        loaded=name;
+    }
+}
+extern "C" JNIEXPORT void JNICALL Java_ru_alexpro_mobile_OfflineEngine_nativeWarm(JNIEnv *e,jobject,jstring path){
+    std::lock_guard<std::mutex> l(guard);
+    try{warm_model(str(e,path));}catch(const std::exception &x){fail(e,x.what());}
+}
 extern "C" JNIEXPORT void JNICALL Java_ru_alexpro_mobile_OfflineEngine_nativeStop(JNIEnv*,jobject){stopped.store(true);}
 extern "C" JNIEXPORT void JNICALL Java_ru_alexpro_mobile_OfflineEngine_nativeUnload(JNIEnv*,jobject){
     std::lock_guard<std::mutex> l(guard); if(model)llama_model_free(model);model=nullptr;loaded.clear();
@@ -24,15 +38,7 @@ extern "C" JNIEXPORT void JNICALL Java_ru_alexpro_mobile_OfflineEngine_nativeGen
     std::lock_guard<std::mutex> l(guard);
     stopped.store(false);
     try{
-        if(!initialized){llama_backend_init();initialized=true;}
-        auto name=str(e,path);
-        if(!model || loaded!=name){
-            if(model)llama_model_free(model);model=nullptr;loaded.clear();
-            auto mp=llama_model_default_params();mp.n_gpu_layers=0;mp.use_mmap=true;
-            model=llama_model_load_from_file(name.c_str(),mp);
-            if(!model)throw std::runtime_error("Не удалось открыть модель");
-            loaded=name;
-        }
+        warm_model(str(e,path));
         if(stopped.load())return;
         auto vocab=llama_model_get_vocab(model);
         int len=e->GetArrayLength(bytes);std::string prompt(len,'\0');e->GetByteArrayRegion(bytes,0,len,reinterpret_cast<jbyte*>(prompt.data()));
