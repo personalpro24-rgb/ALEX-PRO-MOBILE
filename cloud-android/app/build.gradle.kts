@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -16,7 +18,7 @@ android {
         val supabaseKey = providers.environmentVariable("ALEX_SUPABASE_PUBLISHABLE_KEY").orElse("").get()
         require(supabaseUrl.matches(Regex("https://[a-z0-9-]+[.]supabase[.]co"))) { "Set ALEX_SUPABASE_URL" }
         val isPublicKey = supabaseKey.startsWith("sb_publishable_") || runCatching {
-            val payload = String(java.util.Base64.getUrlDecoder().decode(supabaseKey.split(".")[1]))
+            val payload = String(Base64.getUrlDecoder().decode(supabaseKey.split(".")[1]))
             Regex(""""role"\s*:\s*"anon"""").containsMatchIn(payload)
         }.getOrDefault(false)
         require(supabaseKey.matches(Regex("[A-Za-z0-9_.-]+")) && isPublicKey) { "Set Supabase public key, never a service key" }
