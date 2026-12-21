@@ -7,7 +7,6 @@ import android.util.Base64
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
@@ -16,9 +15,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class GroqKeyStore(context: Context) {
-    private val prefs = context.getSharedPreferences("alex_cloud_secret", Context.MODE_PRIVATE)
-    private val alias = "alex_groq_aes"
+/** Stores Supabase session tokens only. Provider credentials never enter the client. */
+private class CloudSession(context: Context) {
+    private val prefs = context.getSharedPreferences("alex_cloud_session", Context.MODE_PRIVATE)
+    private val alias = "alex_supabase_session_aes"
+    init {
+        // Remove the obsolete credential from version 2.7 without reading it.
+        context.getSharedPreferences("alex_cloud_secret", Context.MODE_PRIVATE).edit().clear().commit()
+        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null); if (containsAlias("alex_groq_aes")) deleteEntry("alex_groq_aes") } }
+    }
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         return (ks.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
@@ -26,71 +31,105 @@ internal class GroqKeyStore(context: Context) {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
         }.generateKey()
     }
-    fun read(): String? = runCatching {
-        val encoded = prefs.getString("cipher", null) ?: return null
+    fun read(): JSONObject? {
+        val encoded = prefs.getString("session", null) ?: return null
         val parts = encoded.split(":")
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
-        c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)).toString(Charsets.UTF_8)
-    }.getOrNull()
-    fun save(value: String) {
-        require(value.startsWith("gsk_") && value.length in 12..256 && value.none { it.isWhitespace() }) { "Введите действительный ключ Groq (gsk_…)" }
+        return JSONObject(c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)).toString(Charsets.UTF_8))
+    }
+    fun save(session: JSONObject) {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, key())
         val encoded = Base64.encodeToString(c.iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(c.doFinal(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-        check(prefs.edit().putString("cipher", encoded).commit()) { "Не удалось сохранить ключ" }
+            Base64.encodeToString(c.doFinal(session.toString().toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        check(prefs.edit().putString("session", encoded).commit()) { "Не удалось сохранить сессию" }
     }
-    fun clear() { prefs.edit().remove("cipher").commit() }
 }
 
-internal class GroqEngine {
+internal class GroqEngine(context: Context) {
+    private val sessions = CloudSession(context)
     private val http = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS).callTimeout(120, TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).build()
+        .readTimeout(100, TimeUnit.SECONDS).callTimeout(125, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+    private val media = "application/json; charset=utf-8".toMediaType()
     @Volatile private var running: Call? = null
     fun stop() { running?.cancel() }
-    private fun request(key: String, path: String) = Request.Builder()
-        .url("https://api.groq.com/openai/v1/$path").header("Authorization", "Bearer $key")
+    private fun request(path: String, data: JSONObject, token: String? = null): Request {
+        val builder = Request.Builder().url(BuildConfig.SUPABASE_URL + path)
+            .header("apikey", BuildConfig.SUPABASE_PUBLIC_KEY)
+            .post(data.toString().toRequestBody(media))
+        if (token != null) builder.header("Authorization", "Bearer $token")
+        return builder.build()
+    }
     private fun checkResponse(response: Response) {
         if (!response.isSuccessful) error(when(response.code) {
-            401 -> "Ключ Groq недействителен или просрочен"
-            403 -> "Groq запретил доступ"
-            429 -> "Достигнут лимит Groq. Попробуйте позже"
-            400,404 -> "Модель или запрос не поддерживается Groq. Обновите список моделей"
-            else -> "Groq недоступен: HTTP ${response.code}"
+            401 -> "Сессия истекла. Повторите подключение"
+            403 -> "Облачный сервер запретил доступ"
+            422 -> "Авторизация облачного сервера недоступна"
+            429 -> "Достигнут лимит запросов. Попробуйте позже"
+            400,404 -> "Модель или запрос не поддерживается. Обновите список моделей"
+            else -> "Облачный сервер недоступен: HTTP ${response.code}"
         })
     }
-    fun models(key: String): List<String> = http.newCall(request(key, "models").build()).execute().use { r ->
-        checkResponse(r)
-        val items = JSONObject(r.body?.string() ?: error("Пустой ответ Groq")).getJSONArray("data")
-        (0 until items.length()).map { items.getJSONObject(it) }.filter { it.optBoolean("active", true) }
-            .map { it.getString("id") }.filter { isChatModel(it) }.distinct().sorted()
-            .also { check(it.isNotEmpty()) { "Нет доступных текстовых моделей Groq" } }
+    @Synchronized private fun token(force: Boolean = false): String {
+        val old = sessions.read()
+        if (!force && old != null && old.optLong("expires_at_ms") > System.currentTimeMillis() + 60_000L)
+            return old.getString("access_token")
+        val refresh = old?.optString("refresh_token").orEmpty()
+        val path = if (refresh.isBlank()) "/auth/v1/signup" else "/auth/v1/token?grant_type=refresh_token"
+        val body = if (refresh.isBlank()) JSONObject() else JSONObject().put("refresh_token", refresh)
+        // Do not create a new identity on refresh failures; preserve history.
+        val next = http.newCall(request(path, body)).execute().use { r ->
+            checkResponse(r); JSONObject(r.body?.string() ?: error("Пустая сессия"))
+        }
+        check(next.getString("access_token").isNotBlank() && next.getString("refresh_token").isNotBlank())
+        next.put("expires_at_ms", System.currentTimeMillis() + next.optLong("expires_in", 3600L)*1000L)
+        sessions.save(next)
+        return next.getString("access_token")
     }
-    fun stream(key: String, model: String, messages: JSONArray, max: Int, stopped: () -> Boolean, emit: (String) -> Unit) {
-        val payload = JSONObject().put("model", model).put("messages", messages).put("stream", true)
-            .put("temperature", 0.3).put("max_completion_tokens", max)
-        val call = http.newCall(request(key, "chat/completions").post(payload.toString().toRequestBody("application/json".toMediaType())).build())
-        running = call
+    private fun open(payload: JSONObject, stopped: () -> Boolean = {false}): Response {
+        fun execute(force: Boolean): Response {
+            val t = token(force)
+            val call = http.newCall(request("/functions/v1/alex-chat", payload, t))
+            running = call
+            if (stopped()) call.cancel()
+            return call.execute()
+        }
+        val first = execute(false)
+        if (first.code != 401) return first
+        first.close()
+        if (stopped()) error("Генерация остановлена")
+        return execute(true)
+    }
+    fun models(): List<String> = try {
+        open(JSONObject().put("action","models")).use { r ->
+            checkResponse(r)
+            val items = JSONObject(r.body?.string() ?: error("Пустой ответ")).getJSONArray("models")
+            (0 until items.length()).map { items.getString(it) }.filter { isChatModel(it) }.distinct().sorted()
+                .also { check(it.isNotEmpty()) { "Нет доступных текстовых моделей" } }
+        }
+    } finally { running = null }
+    fun stream(model: String, thread: String, prompt: String, max: Int, stopped: () -> Boolean, emit: (String) -> Unit) {
+        val payload = JSONObject().put("action","chat").put("model",model).put("thread_id",thread)
+            .put("prompt",prompt).put("max_tokens",max)
         try {
-            if (stopped()) { call.cancel(); return }
-            call.execute().use { r ->
+            if (stopped()) return
+            open(payload,stopped).use { r ->
                 checkResponse(r)
-                val source = r.body?.source() ?: error("Пустой ответ Groq")
+                val source = r.body?.source() ?: error("Пустой ответ")
                 var done = false
                 while (!stopped()) {
                     val line = source.readUtf8Line() ?: break
                     if (!line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
-                    if (data == "[DONE]") { done = true; break }
                     val json = JSONObject(data)
-                    if (json.has("error")) error("Ошибка генерации Groq")
-                    val delta = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
-                    val content = delta?.optString("content").orEmpty()
-                    if (content.isNotEmpty() && content != "null") emit(content)
+                    if (json.has("error")) error(json.optString("error","Ответ прерван"))
+                    val delta = json.optString("delta")
+                    if (delta.isNotEmpty() && delta != "null") emit(delta)
+                    if (json.optBoolean("done")) { done = true; break }
                 }
-                check(done || stopped()) { "Поток Groq прерван" }
+                check(done || stopped()) { "Поток облачной модели прерван" }
             }
         } finally { running = null }
     }
