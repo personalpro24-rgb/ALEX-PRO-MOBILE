@@ -2,7 +2,7 @@ name: Build ALEX PRO Offline
 on:
   workflow_dispatch:
   push:
-    branches: [android-public-2.0]
+    branches: [android-public-2.1]
 permissions:
   contents: read
 jobs:
@@ -26,26 +26,31 @@ jobs:
           sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
           mkdir -p android/app/src/main/assets
           cp android/app/src/main/cpp/llama.cpp/LICENSE android/app/src/main/assets/llama-LICENSE.txt
-      - name: Fetch neural voice runtime
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch and verify neural voice runtime
         run: |
           mkdir -p android/app/libs android/app/src/main/assets/neural
-          curl --retry 3 -fL 'https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/1.12.21/sherpa-onnx-static-link-onnxruntime-1.12.21.aar' -o android/app/libs/sherpa-onnx.aar
-          echo '6d1bf9a2ede218d9f33115f494058b83ae5c2af8a8275e64353c3de8c83a2603  android/app/libs/sherpa-onnx.aar' | sha256sum -c
-          curl --retry 3 -fL 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2' -o /tmp/espeak.tar.bz2
-          tar -xjf /tmp/espeak.tar.bz2 -C android/app/src/main/assets/neural
-          test -f android/app/src/main/assets/neural/espeak-ng-data/ru_dict
-          for voice in denis irina; do
-            mkdir -p "android/app/src/main/assets/neural/$voice"
-            curl --retry 3 -fL "https://huggingface.co/csukuangfj/vits-piper-ru_RU-$voice-medium/resolve/main/tokens.txt" -o "android/app/src/main/assets/neural/$voice/tokens.txt"
-            curl --retry 3 -fL "https://huggingface.co/csukuangfj/vits-piper-ru_RU-$voice-medium/resolve/main/MODEL_CARD" -o "android/app/src/main/assets/neural/$voice/MODEL_CARD.txt"
-          done
-          curl --retry 3 -fL 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.12.21/LICENSE' -o android/app/src/main/assets/neural/sherpa-LICENSE.txt
+          curl --retry 3 -fL 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar' -o android/app/libs/sherpa-onnx.aar
+          echo '1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc  android/app/libs/sherpa-onnx.aar' | sha256sum -c
+          curl --retry 3 -fL 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.4/LICENSE' -o android/app/src/main/assets/neural/sherpa-LICENSE.txt
+      - name: Synthesize and test all ten Russian voices
+        run: |
+          python -m pip install --disable-pip-version-check 'sherpa-onnx==1.13.8' numpy soundfile
+          python ci/prepare_supertonic.py
+      - name: Upload voice previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALEX-PRO-voice-previews
+          path: android/app/src/main/assets/neural/preview-*.wav
+          retention-days: 7
       - name: Compile Android APK
         working-directory: android
         run: gradle --no-daemon assembleRelease lintRelease
       - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-2.0-unsigned
+          name: ALEX-PRO-Mobile-2.1-unsigned
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 7
