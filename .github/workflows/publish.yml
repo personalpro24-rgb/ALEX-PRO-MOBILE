@@ -1,7 +1,7 @@
 name: Publish signed ALEX PRO update
 on:
   push:
-    branches: ['distribution-v2.6.0']
+    branches: ['distribution-v2.7.0']
 permissions:
   contents: write
   actions: read
@@ -14,27 +14,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fetch exact build and reconstruct signed APK
         run: |
-          gh run download "$(cat build-run.txt)" --name ALEX-PRO-Mobile-2.6-unsigned --dir unsigned
+          gh run download "$(cat build-run.txt)" --name ALEX-PRO-Mobile-2.7-unsigned --dir unsigned
           base64 -d signed-apk.patch.b64 > signed-apk.patch
-          python3 apply_delta.py unsigned/app-release-unsigned.apk signed-apk.patch ALEX-PRO-Mobile-18.apk
+          python3 apply_delta.py unsigned/app-release-unsigned.apk signed-apk.patch ALEX-PRO-Mobile-19.apk
           python3 - <<'PY'
           import json,hashlib,pathlib
           m=json.loads(pathlib.Path("version.json").read_text())
-          p=pathlib.Path("ALEX-PRO-Mobile-18.apk")
+          p=pathlib.Path("ALEX-PRO-Mobile-19.apk")
           assert p.stat().st_size==m["size"]
           assert hashlib.sha256(p.read_bytes()).hexdigest()==m["sha256"]
           PY
           SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
-          "$SIGNER" verify --verbose --print-certs ALEX-PRO-Mobile-18.apk | tee cert.txt
+          "$SIGNER" verify --verbose --print-certs ALEX-PRO-Mobile-19.apk | tee cert.txt
           grep -F 'certificate SHA-256 digest: d4204362fd480c0c90521e090e3a6478145927000ce106ba333b33c7d5533413' cert.txt
       - name: Publish update
         run: |
-          gh release create v2.6.0 ALEX-PRO-Mobile-18.apk version.json --target "$(cat source-commit.txt)" --title "ALEX PRO 2.6.0" --notes "Selected neural voice is used consistently for chat and voice dialogue; no system voice substitution." --latest
-          gh release view v2.6.0 --json url,assets,tagName
+          gh release create v2.7.0 ALEX-PRO-Mobile-19.apk version.json --target "$(cat source-commit.txt)" --title "ALEX PRO 2.7.0" --notes "Groq cloud engine, encrypted API key, dynamic model selection, streaming chat and offline fallback." --latest
+          gh release view v2.7.0 --json url,assets,tagName
           mkdir check-update
-          gh release download v2.6.0 -p version.json -p ALEX-PRO-Mobile-18.apk -D check-update
+          gh release download v2.7.0 -p version.json -p ALEX-PRO-Mobile-19.apk -D check-update
           cmp version.json check-update/version.json
-          cmp ALEX-PRO-Mobile-18.apk check-update/ALEX-PRO-Mobile-18.apk
-          gh release view --json tagName --jq '.tagName' | grep -Fx v2.6.0
+          cmp ALEX-PRO-Mobile-19.apk check-update/ALEX-PRO-Mobile-19.apk
+          gh release view --json tagName --jq '.tagName' | grep -Fx v2.7.0
           curl --retry 5 --retry-all-errors --retry-delay 3 -fLsS 'https://github.com/personalpro24-rgb/ALEX-PRO-MOBILE/releases/latest/download/version.json' -o latest.json
           cmp version.json latest.json
