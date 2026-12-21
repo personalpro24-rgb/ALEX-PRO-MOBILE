@@ -1,8 +1,8 @@
-name: Build ALEX PRO Offline
+name: Build and publish ALEX PRO
 on:
   workflow_dispatch:
   push:
-    branches: [android-public-2.8]
+    branches: ["android-public-*"]
 permissions:
   contents: read
 jobs:
@@ -51,7 +51,108 @@ jobs:
       - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-2.8-unsigned
+          name: ALEX-PRO-unsigned
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 7
+          if-no-files-found: error
 
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: alex-pro-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ALEX-PRO-unsigned
+          path: unsigned
+      - name: Sign and validate permanent certificate
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ALEX_SIGNING_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ALEX_SIGNING_PASSWORD }}
+          EXPECTED_CERT: ${{ secrets.ALEX_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$KS_B64" && test -n "$KS_PASS" && test -n "$EXPECTED_CERT" || { echo "Configure the permanent ALEX PRO signing secrets first"; exit 1; }
+          umask 077
+          ks="$(mktemp)"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KS_B64" | base64 --decode > "$ks"
+          unset KS_B64
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p release
+          "$bt/zipalign" -P 16 -f 4 unsigned/app-release-unsigned.apk aligned.apk
+          "$bt/apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias alexpro --ks-pass env:KS_PASS --key-pass env:KS_PASS --out signed.apk aligned.apk
+          unset KS_PASS
+          "$bt/apksigner" verify --verbose --print-certs signed.apk > cert.txt
+          cat cert.txt
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' cert.txt)"
+          [[ "$actual" =~ ^[0-9a-f]{64}$ && "$actual" == "${EXPECTED_CERT,,}" ]]
+          test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' cert.txt)" -eq 1
+          "$bt/zipalign" -P 16 -c 4 signed.apk
+          "$bt/aapt" dump badging signed.apk > badging.txt
+          python - <<'PY2'
+          import hashlib,json,pathlib,re
+          apk=pathlib.Path("signed.apk")
+          badging=pathlib.Path("badging.txt").read_text()
+          m=re.search(r"package: name='ru[.]alexpro[.]mobile' versionCode='([0-9]+)' versionName='([0-9]+[.][0-9]+[.][0-9]+)'",badging)
+          assert m, "Wrong package or version"
+          code,name=int(m[1]),m[2]
+          assert code>=20 and apk.stat().st_size<=200*1024*1024
+          out=pathlib.Path("release")/f"ALEX-PRO-Mobile-{code}.apk"
+          apk.rename(out)
+          manifest={"code":code,"version":name,"size":out.stat().st_size,"sha256":hashlib.file_digest(out.open("rb"),"sha256").hexdigest()}
+          pathlib.Path("release/version.json").write_text(json.dumps(manifest,separators=(",",":"))+"\n")
+          PY2
+      - name: Verify upgrade lineage and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          version="$(jq -er .version release/version.json)"
+          code="$(jq -er .code release/version.json)"
+          prev="$(gh release view --json tagName --jq .tagName)"
+          mkdir previous
+          gh release download "$prev" -p version.json -D previous
+          prev_code="$(jq -er .code previous/version.json)"
+          if [[ "$code" == "$prev_code" && "$prev" == "v$version" ]]; then
+            echo "Version already released; refusing to overwrite it."
+            exit 0
+          fi
+          [[ "$code" -gt "$prev_code" ]]
+          gh release download "$prev" -p "ALEX-PRO-Mobile-$prev_code.apk" -D previous
+          prev_apk="previous/ALEX-PRO-Mobile-$prev_code.apk"
+          [[ "$(sha256sum "$prev_apk" | cut -d' ' -f1)" == "$(jq -er .sha256 previous/version.json)" ]]
+          "$bt/apksigner" verify --print-certs "$prev_apk" > previous-cert.txt
+          prev_cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' previous-cert.txt)"
+          new_cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' cert.txt)"
+          if [[ "$prev" == v2.7.0 && "$prev_code" == 19 && "$version" == 2.8.0 && "$code" == 20 ]]; then
+            [[ "$prev_cert" == d4204362fd480c0c90521e090e3a6478145927000ce106ba333b33c7d5533413 ]]
+            [[ "$new_cert" != "$prev_cert" ]]
+            notes="First release with the new permanent signing key. Uninstall 2.7.0 once before installing 2.8.0; local data may be lost. Groq API key is no longer required."
+          else
+            [[ "$prev_cert" == "$new_cert" ]] || { echo "Certificate mismatch; release blocked"; exit 1; }
+            notes="Signed ALEX PRO update; existing installation can be updated."
+          fi
+          gh release create "v$version" release/* --target "$GITHUB_SHA" --title "ALEX PRO $version" --notes "$notes" --draft
+          mkdir published
+          gh release download "v$version" -p version.json -p "ALEX-PRO-Mobile-$code.apk" -D published
+          cmp release/version.json published/version.json
+          cmp "release/ALEX-PRO-Mobile-$code.apk" "published/ALEX-PRO-Mobile-$code.apk"
+          gh release edit "v$version" --draft=false --latest
+          test "$(gh release view --json tagName --jq .tagName)" = "v$version"
+          echo "Verified release v$version"
