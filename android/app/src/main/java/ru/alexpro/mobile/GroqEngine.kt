@@ -50,7 +50,7 @@ private class CloudSession(context: Context) {
 internal class GroqEngine(context: Context) {
     private val sessions = CloudSession(context)
     private val http = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(95, TimeUnit.SECONDS).callTimeout(105, TimeUnit.SECONDS)
+        .readTimeout(150, TimeUnit.SECONDS).callTimeout(180, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
     private val shortHttp = http.newBuilder().connectTimeout(8,TimeUnit.SECONDS).readTimeout(22,TimeUnit.SECONDS).callTimeout(25,TimeUnit.SECONDS).build()
     private val media = "application/json; charset=utf-8".toMediaType()

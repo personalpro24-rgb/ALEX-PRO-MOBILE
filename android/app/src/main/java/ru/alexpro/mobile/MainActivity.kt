@@ -46,6 +46,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import java.util.concurrent.atomic.AtomicBoolean
@@ -602,11 +606,16 @@ private fun speechChunks(raw:String):List<String>{
 
 private fun formattedAnswer(raw:String)=buildAnnotatedString{
     val text=raw
-    val markup=Regex("""\*\*(.+?)\*\*|__(.+?)__""",RegexOption.DOT_MATCHES_ALL)
+    val markup=Regex("""\[([^\]\n]+)\]\s*\((https?://[^\s)]+)\)|(https?://[^\s<>\[\]\)]+)|\*\*(.+?)\*\*|__(.+?)__""")
     var pos=0
     for(match in markup.findAll(text)){
         append(AnswerFormatting.plain(text.substring(pos,match.range.first),trim=false))
-        withStyle(SpanStyle(fontWeight=FontWeight.Bold)){append(AnswerFormatting.plain(match.groupValues[1].ifBlank{match.groupValues[2]}))}
+        val url=match.groupValues[2].ifBlank{match.groupValues[3].trimEnd('.', ',', ';', '!')}
+        if(url.isNotBlank()){
+            val label=match.groupValues[1].ifBlank{runCatching{android.net.Uri.parse(url).host}.getOrNull() ?: url}
+            withLink(LinkAnnotation.Url(url, TextLinkStyles(style=SpanStyle(color=blue,textDecoration=TextDecoration.Underline)))){append(label)}
+            if(match.groupValues[3].isNotBlank())append(match.groupValues[3].removePrefix(url))
+        }else withStyle(SpanStyle(fontWeight=FontWeight.Bold)){append(AnswerFormatting.plain(match.groupValues[4].ifBlank{match.groupValues[5]}))}
         pos=match.range.last+1
     }
     val tail=text.substring(pos)
@@ -622,7 +631,7 @@ private fun formattedAnswer(raw:String)=buildAnnotatedString{
                     block.lines.forEachIndexed { index,line ->
                         Row(Modifier.background(if(index==0)blue.copy(alpha=.12f) else Color.Transparent)){
                             AnswerFormatting.cells(line).forEach { cell ->
-                                Text(formattedAnswer(cell),Modifier.width(140.dp).border(.5.dp,sub.copy(alpha=.25f)).padding(8.dp),color=Color.White,fontSize=14.sp,fontWeight=if(index==0)FontWeight.Bold else FontWeight.Normal)
+                                Text(formattedAnswer(cell),Modifier.width(180.dp).border(.5.dp,sub.copy(alpha=.25f)).padding(8.dp),color=Color.White,fontSize=14.sp,fontWeight=if(index==0)FontWeight.Bold else FontWeight.Normal)
                             }
                         }
                     }
