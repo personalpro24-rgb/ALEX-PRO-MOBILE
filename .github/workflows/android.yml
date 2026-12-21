@@ -2,7 +2,7 @@ name: Build and publish ALEX PRO
 on:
   workflow_dispatch:
   push:
-    branches: ["android-public-*"]
+    branches: ["android-public-*", "release-3.0"]
 permissions:
   contents: read
 jobs:
