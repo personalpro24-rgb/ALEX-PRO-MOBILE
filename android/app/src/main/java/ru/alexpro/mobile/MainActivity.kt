@@ -46,6 +46,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -122,17 +125,18 @@ private val promptIdeas=listOf(
     "Посоветуй простой рецепт.", "Что интересного можно сделать дома?", "Как научиться рисовать?"
 )
 private fun speechChunks(raw:String):List<String>{
-    val cleaned=raw
+    val cleaned=RussianSpeech.normalize(raw
         .replace(Regex("""(?is)```.*?```""")," Фрагмент кода. ")
         .replace(Regex("""\[([^\]]+)]\(https?://[^)]+\)"""),"$1")
         .replace(Regex("""https?://\S+"""),"ссылка")
         .replace(Regex("""(?m)^\s*[-*•]\s+"""),"")
         .replace(Regex("""(?m)^\s*#{1,6}\s*"""),"")
         .replace(Regex("""[*_\x60~]+"""),"")
+        .replace(Regex("""[\p{IsHan}]+""")," ")
         .replace(Regex("""(?iu)(?<![\p{L}\p{N}])(?:alex\s*pro|алекс\s*пр[оа])(?:\u0301)?(?![\p{L}\p{N}])[.!?]?"""),"Алекс. Про!")
         .replace(Regex("""[\n\r]+"""),". ")
         .replace(Regex("""([.!?])\s*\.+"""),"$1 ")
-        .replace(Regex("""\s+""")," ").trim()
+        .replace(Regex("""\s+""")," ").trim())
     if(cleaned.isBlank())return emptyList()
     val iterator=BreakIterator.getSentenceInstance(Locale("ru","RU"))
     iterator.setText(cleaned)
@@ -141,8 +145,8 @@ private fun speechChunks(raw:String):List<String>{
     var end=iterator.next()
     while(end!=BreakIterator.DONE){
         var sentence=cleaned.substring(start,end).trim()
-        while(sentence.length>230){
-            val cut=sentence.lastIndexOf(' ',230).takeIf{it>100}?:230
+        while(sentence.length>100){
+            val cut=sentence.lastIndexOf(' ',100).takeIf{it>45}?:100
             chunks.add(sentence.substring(0,cut).trim())
             sentence=sentence.substring(cut).trim()
         }
@@ -164,7 +168,7 @@ private fun speechChunks(raw:String):List<String>{
     var updateFile by remember{mutableStateOf<java.io.File?>(null)}
     var availableUpdate by remember{mutableStateOf<MobileUpdate?>(null)}
     var updateDialog by remember{mutableStateOf(false)}
-    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.3.0"}
+    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.4.0"}
     fun checkUpdates(manual:Boolean=false){
         if(updateBusy)return
         updateBusy=true
@@ -211,6 +215,10 @@ private fun speechChunks(raw:String):List<String>{
     val voicePrefs=remember{context.getSharedPreferences("alex_voice",Context.MODE_PRIVATE)}
     var voiceAuto by remember{mutableStateOf(voicePrefs.getBoolean("auto",true))}
     var listen by remember{mutableStateOf(false)}
+    var conversation by remember{mutableStateOf(false)}
+    var speechEnded by remember{mutableStateOf(false)}
+    var listenRetry by remember{mutableIntStateOf(0)}
+    var activeScreen by remember{mutableStateOf(true)}
     var dictate by remember{mutableStateOf(false)}
     var speechEpoch by remember{mutableIntStateOf(0)}
     var playingText by remember{mutableStateOf<String?>(null)}
@@ -274,7 +282,7 @@ private fun speechChunks(raw:String):List<String>{
         }
     }
     DisposableEffect(Unit){
-        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
+        onDispose{voiceJob?.cancel();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel();CoroutineScope(Dispatchers.IO).launch{neural.close()}}
     }
     fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
         try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
@@ -283,52 +291,121 @@ private fun speechChunks(raw:String):List<String>{
         finally{downloading=false}
     }}
     LaunchedEffect(Unit){if(!ready)startDownload()}
-    fun send(raw:String,aloud:Boolean=false){
+    fun send(raw:String,aloud:Boolean=false,fromVoice:Boolean=false){
         val q=raw.trim();if(q.isEmpty()||!ready||generating)return
         stopSpeech();speechMessage=""
         if(chatId.isEmpty()||chats.none{it.id==chatId})newChat()
-        val id=chatId;val old=chats.first{it.id==id}.entries.takeLast(if(mode=="Умно")8 else 4)
+        val id=chatId;val old=chats.first{it.id==id}.entries.takeLast(if(fromVoice)2 else if(mode=="Умно")8 else 4)
         append(id,Entry("user",q));input="";partial="";generating=true;status="ALEX PRO думает…"
         val prompt=buildString{
-            append("<|im_start|>system\nТы ALEX PRO, полезный ИИ-помощник. Отвечай на русском, ясно и без повторов. Если не знаешь ответ, скажи об этом. "+(if(aloud)"Пиши простыми короткими предложениями, без таблиц и оформления. " else "")+"<|im_end|>\n")
-            old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(400).replace("<|","‹|")+"<|im_end|>\n")}
+            append("<|im_start|>system\nТы ALEX PRO, полезный ИИ-помощник. Отвечай на русском, ясно и без повторов. Если не знаешь ответ, скажи об этом. "+(if(fromVoice)"Это голосовой разговор. Сразу дай короткий прямой ответ в одном или двух предложениях. Только русский язык, без иероглифов, без списков. " else "")+"<|im_end|>\n")
+            old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(if(fromVoice)180 else 400).replace("<|","‹|")+"<|im_end|>\n")}
             append("<|im_start|>user\n"+q.take(1800).replace("<|","‹|")+"<|im_end|>\n<|im_start|>assistant\n")
         }
+        val stream=if(aloud)Channel<String>(Channel.UNLIMITED) else null
+        val chosen=selectedVoice
+        val rate=speechRate
+        val epoch=speechEpoch
+        if(stream!=null){
+            voiceBusy=true;speechMessage="Подготовка речи…"
+            voiceJob=scope.launch{
+                try{
+                    neural.speakStream(chosen,stream,rate){p->scope.launch{if(voiceBusy&&speechEpoch==epoch){speechMessage=p;speaking=p=="Говорю…"}}}
+                    installedVoices=NeuralVoice.entries.filter{neural.ready(it)}.toSet()
+                    if(speechEpoch==epoch)speechMessage=""
+                }catch(e:CancellationException){throw e}
+                catch(e:Throwable){if(speechEpoch==epoch){speechMessage=e.message?:"Ошибка озвучивания";conversation=false}}
+                finally{stream.cancel();if(voiceJob==coroutineContext[Job]){voiceBusy=false;speaking=false;playingText=null}}
+            }
+        }
         scope.launch{
-            var output="";var failed=false
+            var output="";var failed=false;var emitted=0
+            fun flush(final:Boolean){
+                if(stream==null)return
+                if(emitted>output.length)return
+                val rest=output.substring(emitted)
+                // Never split a decimal number. Prefer a finished sentence, or a long clause.
+                val boundary=if(final)rest.length else Regex("""[!?。]|[.](?=\s|$)""").findAll(rest)
+                    .firstOrNull{it.range.last>=18 && it.range.last<rest.length-1}?.range?.last?.plus(1)
+                    ?: if(rest.length>=100)rest.lastIndexOf(' ',90).takeIf{it>45}?:0 else 0
+                if(boundary>0){
+                    emitted+=boundary
+                    speechChunks(rest.take(boundary)).forEach{stream.trySend(it)}
+                }
+            }
             try{withContext(Dispatchers.IO){
-                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,4),object:OfflineEngine.Output{
-                    override fun onText(bytes:ByteArray){output=bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD');val snapshot=output;scope.launch{if(generating)partial=snapshot}}
+                OfflineEngine.nativeGenerate(download.model.absolutePath,prompt.toByteArray(Charsets.UTF_8),if(fromVoice)if(mode=="Умно")128 else 80 else when(mode){"Быстро"->96;"Умно"->512;else->256},Runtime.getRuntime().availableProcessors().coerceIn(2,if(aloud)3 else 4),object:OfflineEngine.Output{
+                    override fun onText(bytes:ByteArray){
+                        output=bytes.toString(Charsets.UTF_8).trimEnd('\uFFFD')
+                        flush(false)
+                        val snapshot=output;scope.launch{if(generating)partial=snapshot}
+                    }
                 })
             }}catch(e:CancellationException){throw e}catch(e:Throwable){failed=true;status="Не удалось подготовить ответ. Попробуйте снова."}
-            finally{if(output.isNotBlank()){append(id,Entry("assistant",output.trim()));if(aloud&&!failed)speak(output)};partial="";generating=false;if(!failed)status=if(output.isBlank())"Генерация остановлена" else ""}
+            finally{
+                if(!failed)flush(true)
+                stream?.close()
+                if(output.isNotBlank())append(id,Entry("assistant",output.trim()))
+                partial="";generating=false
+                if(!failed)status=if(output.isBlank())"Генерация остановлена" else ""
+                else conversation=false
+            }
         }
     }
-    fun stopVoice(){val old=recognizer;recognizer=null;listen=false;old?.cancel();old?.destroy()}
+    fun stopVoice(){val old=recognizer;recognizer=null;listen=false;speechEnded=false;old?.cancel();old?.destroy()}
     fun startVoice(){
         val intoInput=dictate
-        if(!ready||generating||listen)return
-        stopSpeech();speechMessage="";voiceResult=""
+        if(!ready||generating||listen||voiceBusy||!activeScreen)return
+        speechMessage="";voiceResult="";speechEnded=false
         try{
             val onDevice=Build.VERSION.SDK_INT>=31&&SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
-            if(!onDevice){status="Распознавание речи недоступно. Установите русский язык в настройках телефона.";return}
+            if(!onDevice){conversation=false;status="Распознавание речи недоступно. Установите русский язык в настройках телефона.";return}
             val r=SpeechRecognizer.createOnDeviceSpeechRecognizer(context);recognizer=r;listen=true;status="Слушаю…"
             r.setRecognitionListener(object:RecognitionListener{
                 override fun onReadyForSpeech(params:Bundle?){}
                 override fun onBeginningOfSpeech(){}
                 override fun onRmsChanged(rmsdB:Float){}
                 override fun onBufferReceived(buffer:ByteArray?){}
-                override fun onEndOfSpeech(){status="Распознаю…"}
-                override fun onError(error:Int){if(recognizer===r){stopVoice();status="Речь не распознана. Попробуйте снова."}}
-                override fun onResults(results:Bundle?){if(recognizer!==r)return;val q=results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty();stopVoice();voiceResult=q;if(q.isNotBlank()){if(intoInput){input=(input.trimEnd()+if(input.isBlank())q else " "+q).take(1800);status=""}else send(q,voiceAuto)}else status="Речь не распознана"}
-                override fun onPartialResults(partialResults:Bundle?){voiceResult=partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()}
+                override fun onEndOfSpeech(){if(recognizer===r){speechEnded=true;status="Распознаю…"}}
+                override fun onError(error:Int){if(recognizer===r){
+                    stopVoice()
+                    if(conversation&&!intoInput&&(error==SpeechRecognizer.ERROR_SPEECH_TIMEOUT||error==SpeechRecognizer.ERROR_NO_MATCH||error==SpeechRecognizer.ERROR_RECOGNIZER_BUSY)){
+                        listenRetry++
+                        if(error==SpeechRecognizer.ERROR_RECOGNIZER_BUSY&&listenRetry>=4){conversation=false;status="Микрофон занят. Нажмите для продолжения."}else status="Продолжаю слушать…"
+                    }else{conversation=false;status="Речь не распознана. Попробуйте снова."}
+                }}
+                override fun onResults(results:Bundle?){if(recognizer!==r)return;val q=results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty();stopVoice();voiceResult=q;if(q.isNotBlank()){listenRetry=0};if(q.isNotBlank()){if(intoInput){input=(input.trimEnd()+if(input.isBlank())q else " "+q).take(1800);status=""}else send(q,voiceAuto,fromVoice=true)}else status="Речь не распознана"}
+                override fun onPartialResults(partialResults:Bundle?){if(recognizer!==r)return;voiceResult=partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()}
                 override fun onEvent(eventType:Int,params:Bundle?){}
             })
             r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE,"ru-RU").putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true).putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true))
-        }catch(e:Exception){stopVoice();status="Микрофон недоступен"}
+        }catch(e:Exception){stopVoice();conversation=false;status="Микрофон недоступен"}
     }
-    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){if(it)startVoice()else status="Разрешите микрофон"}
-    fun mic(intoInput:Boolean=false){if(listen){recognizer?.stopListening();return};dictate=intoInput;if(ContextCompat.checkSelfPermission(context,Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)startVoice()else permission.launch(Manifest.permission.RECORD_AUDIO)}
+    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){if(it)startVoice()else{conversation=false;status="Разрешите микрофон"}}
+    fun endConversation(){conversation=false;stopVoice();if(generating)OfflineEngine.nativeStop();stopSpeech();speechMessage="";status="Разговор остановлен"}
+    fun mic(intoInput:Boolean=false){
+        if(!intoInput&&conversation){endConversation();return}
+        if(listen){if(intoInput&&dictate)recognizer?.stopListening() else stopVoice();return}
+        stopSpeech();dictate=intoInput;conversation=!intoInput;listenRetry=0
+        if(ContextCompat.checkSelfPermission(context,Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)startVoice()else permission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+    // A microphone session ends naturally after silence. Reopen only when the user has left continuous mode running.
+    LaunchedEffect(conversation,tab,activeScreen,listen,generating,voiceBusy,listenRetry){
+        if(conversation&&tab==1&&activeScreen&&!listen&&!generating&&!voiceBusy){
+            delay(if(listenRetry>0)900L else 350L)
+            if(conversation&&tab==1&&activeScreen&&!listen&&!generating&&!voiceBusy&&ContextCompat.checkSelfPermission(context,Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED){dictate=false;startVoice()}
+        }
+    }
+    LaunchedEffect(tab){if(tab!=1&&conversation){conversation=false;stopVoice()}}
+    val lifecycle=(context as? ComponentActivity)?.lifecycle
+    DisposableEffect(lifecycle){
+        val observer=LifecycleEventObserver{_,event->
+            if(event==Lifecycle.Event.ON_STOP){activeScreen=false;conversation=false;stopVoice();stopSpeech()}
+            else if(event==Lifecycle.Event.ON_START)activeScreen=true
+        }
+        lifecycle?.addObserver(observer)
+        onDispose{lifecycle?.removeObserver(observer)}
+    }
     LaunchedEffect(entries.size,partial){if(tab==0&&(entries.isNotEmpty()||partial.isNotBlank()))runCatching{list.scrollToItem((entries.size-1+if(partial.isNotBlank())1 else 0).coerceAtLeast(0))}}
     MaterialTheme(colorScheme=darkColorScheme(primary=blue,secondary=purple,background=space,surface=surface,onSurface=Color.White)){
         ModalNavigationDrawer(drawerState=drawer,gesturesEnabled=!generating&&!listen,drawerContent={
@@ -388,16 +465,17 @@ private fun speechChunks(raw:String):List<String>{
                         Column(Modifier.fillMaxSize().padding(horizontal=20.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Spacer(Modifier.weight(.35f))
                             Orb(generating||listen||speaking,Modifier.fillMaxWidth().weight(2.3f))
-                            Text(if(listen)"Слушаю…" else if(generating)"Думаю…" else if(speaking)"Говорю…" else if(voiceBusy)"Подготовка голоса…" else "Готов к разговору",fontSize=23.sp,fontWeight=FontWeight.SemiBold)
-                            Text(if(speechMessage.isNotBlank())speechMessage else if(voiceResult.isNotBlank())voiceResult else status,color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(8.dp))
+                            Text(if(listen)if(speechEnded)"Распознаю…" else "Слушаю…" else if(speaking)"Говорю…" else if(generating)"Думаю…" else if(voiceBusy)"Подготовка голоса…" else "Готов к разговору",fontSize=23.sp,fontWeight=FontWeight.SemiBold)
+                            Text(if(listen||generating&&!speaking)status else if(speechMessage.isNotBlank())speechMessage else if(voiceResult.isNotBlank())voiceResult else status,color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(8.dp))
                             if(partial.isNotBlank())Text(partial.takeLast(250),maxLines=4,color=Color.White,textAlign=TextAlign.Center)
                             Wave(generating||listen||speaking)
+                            if(conversation)Text("Разговор включён · микрофон возобновится после ответа",color=sub,fontSize=12.sp,textAlign=TextAlign.Center)
                             Row(Modifier.fillMaxWidth().padding(vertical=12.dp),horizontalArrangement=Arrangement.SpaceEvenly,verticalAlignment=Alignment.CenterVertically){
                                 FilledTonalIconButton(onClick={tab=0},modifier=Modifier.size(48.dp)){Text("⌨",fontSize=22.sp)}
-                                Button(onClick={if(generating)OfflineEngine.nativeStop()else mic()},modifier=Modifier.size(76.dp),shape=CircleShape,colors=ButtonDefaults.buttonColors(containerColor=purple,contentColor=Color.White),contentPadding=PaddingValues(0.dp)){Text(if(generating||listen)"■" else "🎙",fontSize=27.sp)}
+                                Button(onClick={if(conversation)endConversation()else if(generating)OfflineEngine.nativeStop()else mic()},modifier=Modifier.size(76.dp),shape=CircleShape,colors=ButtonDefaults.buttonColors(containerColor=purple,contentColor=Color.White),contentPadding=PaddingValues(0.dp)){Text(if(conversation||generating||listen)"■" else "🎙",fontSize=27.sp)}
                                 FilledTonalIconButton(onClick={tab=2},modifier=Modifier.size(48.dp)){Text("⚙",fontSize=22.sp)}
                             }
-                            if(voiceBusy)TextButton(onClick={stopSpeech();speechMessage="Остановлено"}){Text("Остановить озвучивание")} else if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
+                            if(voiceBusy)TextButton(onClick={conversation=false;stopSpeech();speechMessage="Остановлено"}){Text("Остановить озвучивание")} else if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
                             Spacer(Modifier.weight(.25f))
                         }
                     }else if(tab==0){
@@ -418,7 +496,7 @@ private fun speechChunks(raw:String):List<String>{
                                 OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating&&!voiceBusy){Text(selectedVoice.title+"  ▾")}
                                 if(selectedVoice !in installedVoices)Text("Общий речевой движок: около 145 МБ один раз. Используется только выбранный голос.",color=sub,fontSize=13.sp)
                                 Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                                    if(voiceBusy)TextButton(onClick={stopSpeech();speechMessage="Остановлено"}){Text("Остановить")}
+                                    if(voiceBusy)TextButton(onClick={conversation=false;stopSpeech();speechMessage="Остановлено"}){Text("Остановить")}
                                     else{
                                         if(selectedVoice !in installedVoices)TextButton(onClick={installVoice()},enabled=!listen&&!generating){Text("Подготовить голос")}
                                         TextButton(onClick={previewVoice(selectedVoice)},enabled=!listen&&!generating){Text("Прослушать")}

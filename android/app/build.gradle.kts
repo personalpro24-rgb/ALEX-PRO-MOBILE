@@ -15,8 +15,8 @@ android {
         targetSdk = 35
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", "-DCMAKE_BUILD_TYPE=Release") } }
-        versionCode = 15
-        versionName = "2.3.0"
+        versionCode = 16
+        versionName = "2.4.0"
     }
     packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }
     buildTypes { release { isMinifyEnabled = false } }
@@ -35,5 +35,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

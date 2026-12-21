@@ -2,7 +2,7 @@ name: Build ALEX PRO Offline
 on:
   workflow_dispatch:
   push:
-    branches: [android-public-2.3]
+    branches: [android-public-2.4]
 permissions:
   contents: read
 jobs:
@@ -47,10 +47,10 @@ jobs:
           retention-days: 7
       - name: Compile Android APK
         working-directory: android
-        run: gradle --no-daemon assembleRelease lintRelease
+        run: gradle --no-daemon assembleRelease lintRelease testReleaseUnitTest
       - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:
-          name: ALEX-PRO-Mobile-2.3-unsigned
+          name: ALEX-PRO-Mobile-2.4-unsigned
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           retention-days: 7

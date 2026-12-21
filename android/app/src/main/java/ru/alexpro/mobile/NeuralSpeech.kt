@@ -11,6 +11,10 @@ import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.k2fsa.sherpa.onnx.GenerationConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -35,6 +39,7 @@ internal class NeuralSpeech(private val context:Context){
     private data class Part(val name:String,val size:Long,val sha:String)
     private val dir=File(context.filesDir,"supertonic_voices_v1").apply{mkdirs()}
     private val mutex=Mutex()
+    private var cachedTts:OfflineTts?=null
     private val client=OkHttpClient.Builder().connectTimeout(30,TimeUnit.SECONDS).readTimeout(45,TimeUnit.SECONDS).build()
     private val manifest by lazy{JSONObject(context.assets.open("neural/manifest.json").bufferedReader().use{it.readText()})}
     private val parts by lazy{val a=manifest.getJSONArray("files");(0 until a.length()).map{val p=a.getJSONObject(it);Part(p.getString("name"),p.getLong("size"),p.getString("sha"))}}
@@ -87,37 +92,57 @@ internal class NeuralSpeech(private val context:Context){
             while(player.isPlaying){delay(40)}
         }finally{player.release()}
     }
-    suspend fun speak(v:NeuralVoice,chunks:List<String>,rate:Float,progress:(String)->Unit)=withContext(Dispatchers.IO){
+    suspend fun close()=withContext(Dispatchers.IO){mutex.withLock{cachedTts?.release();cachedTts=null}}
+    private suspend fun engine(v:NeuralVoice,progress:(String)->Unit):OfflineTts{
+        cachedTts?.let{return it}
+        prepare(progress)
+        coroutineContext.ensureActive()
+        progress("Подготовка голоса: ${v.title}…")
+        val style=parts.first{it.name=="voice.bin"}
+        if(!verified(style)){
+            val target=File(dir,style.name)
+            context.assets.open("neural/voice.bin").use{input->target.outputStream().use{input.copyTo(it)}}
+            val sha=MessageDigest.getInstance("SHA-256").digest(target.readBytes()).joinToString(""){"%02x".format(it.toInt() and 255)}
+            check(target.length()==style.size&&sha==style.sha){"Файл голоса повреждён"}
+            File(dir,style.name+".ok").writeText(style.sha)
+        }
+        val config=OfflineTtsConfig(model=OfflineTtsModelConfig(
+            supertonic=OfflineTtsSupertonicModelConfig(durationPredictor=path("duration_predictor.int8.onnx"),
+                textEncoder=path("text_encoder.int8.onnx"),vectorEstimator=path("vector_estimator.int8.onnx"),
+                vocoder=path("vocoder.int8.onnx"),ttsJson=path("tts.json"),unicodeIndexer=path("unicode_indexer.bin"),voiceStyle=path("voice.bin")),
+            numThreads=Runtime.getRuntime().availableProcessors().coerceIn(2,4),debug=false,provider="cpu"),maxNumSentences=1,silenceScale=.12f)
+        return OfflineTts(config=config).also{cachedTts=it}
+    }
+    suspend fun speak(v:NeuralVoice,chunks:List<String>,rate:Float,progress:(String)->Unit)=coroutineScope{
+        val queue=Channel<String>(Channel.UNLIMITED)
+        chunks.forEach{queue.trySend(it)}
+        queue.close()
+        speakStream(v,queue,rate,progress)
+    }
+    private data class SpeechAudio(val samples:FloatArray,val rate:Int)
+    suspend fun speakStream(v:NeuralVoice,chunks:ReceiveChannel<String>,rate:Float,progress:(String)->Unit)=withContext(Dispatchers.IO){
         mutex.withLock{
-            prepare(progress)
-            coroutineContext.ensureActive()
-            progress("Подготовка речи: ${v.title}…")
-            // Voice styles are packaged with the app; only the selected SID is synthesized.
-            val style=parts.first{it.name=="voice.bin"}
-            if(!verified(style)){
-                val target=File(dir,style.name)
-                context.assets.open("neural/voice.bin").use{input->target.outputStream().use{input.copyTo(it)}}
-                val sha=MessageDigest.getInstance("SHA-256").digest(target.readBytes()).joinToString(""){"%02x".format(it.toInt() and 255)}
-                check(target.length()==style.size&&sha==style.sha){"Файл голоса повреждён"}
-                File(dir,style.name+".ok").writeText(style.sha)
-            }
-            val config=OfflineTtsConfig(model=OfflineTtsModelConfig(
-                supertonic=OfflineTtsSupertonicModelConfig(durationPredictor=path("duration_predictor.int8.onnx"),
-                    textEncoder=path("text_encoder.int8.onnx"),vectorEstimator=path("vector_estimator.int8.onnx"),
-                    vocoder=path("vocoder.int8.onnx"),ttsJson=path("tts.json"),unicodeIndexer=path("unicode_indexer.bin"),voiceStyle=path("voice.bin")),
-                numThreads=3,debug=false,provider="cpu"),maxNumSentences=1,silenceScale=.12f)
-            val tts=OfflineTts(config=config)
-            try{
-                val job=coroutineContext[Job]
-                for(chunk in chunks){
-                    coroutineContext.ensureActive()
-                    progress("Подготовка речи…")
-                    val audio=tts.generateWithConfigAndCallback(chunk,GenerationConfig(sid=v.sid,speed=rate.coerceIn(.75f,1.15f),numSteps=12,extra=mapOf("lang" to "ru"))){if(job?.isActive!=false)1 else 0}
-                    coroutineContext.ensureActive()
-                    progress("Говорю…")
-                    play(audio.samples,audio.sampleRate)
+            val tts=engine(v,progress)
+            coroutineScope{
+                val audioQueue=Channel<SpeechAudio>(1)
+                val producer=launch{
+                    try{
+                        val job=coroutineContext[Job]
+                        for(chunk in chunks){
+                            coroutineContext.ensureActive()
+                            val audio=tts.generateWithConfigAndCallback(chunk,GenerationConfig(sid=v.sid,speed=rate.coerceIn(.75f,1.15f),numSteps=6,extra=mapOf("lang" to "ru"))){if(job?.isActive!=false)1 else 0}
+                            coroutineContext.ensureActive()
+                            audioQueue.send(SpeechAudio(audio.samples,audio.sampleRate))
+                        }
+                    }finally{audioQueue.close()}
                 }
-            }finally{tts.release()}
+                try{
+                    for(audio in audioQueue){
+                        progress("Говорю…")
+                        play(audio.samples,audio.rate)
+                    }
+                }finally{producer.cancel();audioQueue.cancel()}
+            }
         }
     }
     private suspend fun play(samples:FloatArray,rate:Int){

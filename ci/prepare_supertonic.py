@@ -32,7 +32,7 @@ sample="Привет! Я Алекс. Про! Чем могу вам помочь
 for sid in range(10):
     g=sherpa_onnx.GenerationConfig()
     g.sid=sid
-    g.num_steps=12
+    g.num_steps=6
     g.speed=1.0
     g.extra={"lang":"ru"}
     start=time.monotonic()
