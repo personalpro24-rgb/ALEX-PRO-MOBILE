@@ -376,12 +376,12 @@ private fun speechChunks(raw:String):List<String>{
                 }
                 if(!stopped.get()&&output.isBlank())error("Сервис вернул пустой ответ")
             }catch(e:CancellationException){throw e}
-            catch(e:Throwable){if(!stopped.get()){failed=true;status=if(e is java.io.IOException)"Нет соединения с ALEX PRO" else e.message ?: "Не удалось подготовить ответ"}}
+            catch(e:Throwable){if(!stopped.get()){failed=true;status=if(e is java.io.IOException)"Соединение прервано. Повторите запрос." else e.message ?: "Не удалось подготовить ответ"}}
             finally{
                 if(!failed&&!stopped.get()){if(stream==null)output=AnswerFormatting.finish(output);flush(true)}
                 stream?.close()
                 val completed=AnswerFormatting.finish(output)
-                if(completed.isNotBlank())append(id,Entry("assistant",completed))
+                if(!failed&&!stopped.get()&&completed.isNotBlank())append(id,Entry("assistant",completed))
                 partial="";generating=false
                 if(!failed)status=if(stopped.get()||output.isBlank())"Генерация остановлена" else ""
                 else conversation=false
