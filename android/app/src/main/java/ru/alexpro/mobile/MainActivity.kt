@@ -172,7 +172,7 @@ private fun speechChunks(raw:String):List<String>{
     var updateFile by remember{mutableStateOf<java.io.File?>(null)}
     var availableUpdate by remember{mutableStateOf<MobileUpdate?>(null)}
     var updateDialog by remember{mutableStateOf(false)}
-    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.9.0"}
+    val appVersion=remember{context.packageManager.getPackageInfo(context.packageName,0).versionName ?: "2.9.2"}
     fun checkUpdates(manual:Boolean=false){
         if(updateBusy)return
         updateBusy=true
@@ -205,7 +205,15 @@ private fun speechChunks(raw:String):List<String>{
     var chats by remember{mutableStateOf(store.read())}
     var chatId by remember{mutableStateOf("")}
     var tab by remember{mutableIntStateOf(0)}
-    var suggestions by remember{mutableStateOf(promptIdeas.shuffled().take(4))}
+    val suggestionDeck=remember{promptIdeas.shuffled().toMutableList()}
+    var suggestions by remember{mutableStateOf(suggestionDeck.take(4))}
+    fun nextSuggestions(){
+        val old=suggestions.toSet()
+        if(suggestionDeck.size<4){suggestionDeck.clear();suggestionDeck.addAll(promptIdeas.shuffled())}
+        val next=suggestionDeck.filterNot{it in old}.take(4)
+        suggestionDeck.removeAll(next.toSet())
+        suggestions=if(next.isEmpty())promptIdeas.shuffled().take(4) else next
+    }
     var status by remember{mutableStateOf("")}
     var generating by remember{mutableStateOf(false)}
     var partial by remember{mutableStateOf("")}
@@ -244,7 +252,7 @@ private fun speechChunks(raw:String):List<String>{
     var deleting by remember{mutableStateOf(false)}
     var showPrivacy by remember{mutableStateOf(false)}
     var showVoices by remember{mutableStateOf(false)}
-    var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("neural_rate",1f).coerceIn(.75f,1.15f))}
+    val speechRate=1f
     var speechMessage by remember{mutableStateOf("")}
     var speaking by remember{mutableStateOf(false)}
     var voiceBusy by remember{mutableStateOf(false)}
@@ -254,7 +262,7 @@ private fun speechChunks(raw:String):List<String>{
     val entries=chats.firstOrNull{it.id==chatId}?.entries.orEmpty()
     val list=rememberLazyListState()
     fun persist(){store.save(chats)}
-    fun newChat(){suggestions=promptIdeas.shuffled().take(4);val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
+    fun newChat(){nextSuggestions();val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun deleteChats(target:LocalThread?){
         if(deleting)return
         deleting=true
@@ -263,7 +271,7 @@ private fun speechChunks(raw:String):List<String>{
                 withContext(Dispatchers.IO){groq.deleteChats(target?.id)}
                 chats=if(target==null)emptyList() else chats.filterNot{it.id==target.id}
                 if(target==null||chatId==target.id)chatId=""
-                persist();status="История удалена";deleteTarget=null;deleteAll=false
+                persist();status="";deleteTarget=null;deleteAll=false
             }catch(e:Exception){status=e.message?:"Не удалось удалить чат"}
             finally{deleting=false}
         }
@@ -452,7 +460,7 @@ private fun speechChunks(raw:String):List<String>{
                         if(entries.isEmpty()&&!generating&&input.isBlank()){
                             Row(Modifier.fillMaxWidth().padding(start=14.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically){
                                 Text("Попробуйте спросить",color=sub,fontSize=13.sp,modifier=Modifier.weight(1f))
-                                TextButton(onClick={suggestions=promptIdeas.filterNot{it in suggestions}.shuffled().take(4)}){Text("Другие ↻",fontSize=12.sp)}
+                                TextButton(onClick={nextSuggestions()}){Text("Другие ↻",fontSize=12.sp)}
                             }
                             LazyRow(contentPadding=PaddingValues(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                                 items(suggestions){q->
@@ -513,8 +521,6 @@ private fun speechChunks(raw:String):List<String>{
                                         TextButton(onClick={previewVoice(selectedVoice)},enabled=!listen&&!generating){Text("Прослушать")}
                                     }
                                 }
-                                Text("Скорость речи · ${(speechRate*100).roundToInt()}%",color=sub)
-                                Slider(value=speechRate,onValueChange={speechRate=it;voicePrefs.edit().putFloat("neural_rate",it).apply()},valueRange=.75f..1.15f,enabled=!voiceBusy)
                                 if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
                             }
                             item{
@@ -526,7 +532,7 @@ private fun speechChunks(raw:String):List<String>{
                                 else OutlinedButton(onClick={checkUpdates(true)},enabled=!updateBusy){Text("Проверить обновления")}
                             }
                             item{TextButton(onClick={deleteAll=true},enabled=chats.isNotEmpty()&&!generating&&!deleting){Text("Удалить все чаты")}}
-                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO $appVersion\nСоздатель проекта: Юрий · AlexProApps",color=sub);TextButton(onClick={showPrivacy=true}){Text("Конфиденциальность")}}
+                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO $appVersion",color=sub);TextButton(onClick={context.startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://t.me/the_real_aleksandrovich")))}){Text("Создатель: Юрий · AlexProApps")};TextButton(onClick={showPrivacy=true}){Text("Конфиденциальность")}}
                         }
                     }
                 }
