@@ -41,7 +41,7 @@ async function boundedBody(req: Request) {
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 Deno.serve(async (req:Request) => {
   const started=Date.now();
-  if(!url||!service||!publicKey||!groq) return json({error:"Сервер не настроен"},503);
+  if(!url||!service||!publicKey) return json({error:"Сервер не настроен"},503);
   if(req.method!=="POST") return json({error:"POST required"},405);
   const auth = req.headers.get("authorization");
   if(!auth?.startsWith("Bearer ")) return json({error:"Требуется авторизация"},401);
@@ -58,10 +58,14 @@ Deno.serve(async (req:Request) => {
     if(body.action==="delete"){
       if(body.thread_id!==undefined && (typeof body.thread_id!=="string"||!uuid.test(body.thread_id)))return json({error:"Некорректный чат"},400);
       const filter="alex_chat_turns?user_id=eq."+uid+(body.thread_id?"&thread_id=eq."+body.thread_id:"");
-      await db(filter,"DELETE");
-      return json({ok:true});
+      try{await db(filter,"DELETE");return json({ok:true});}
+      catch{return json({error:"Не удалось удалить историю из базы Supabase"},503);}
     }
-    if(body.action==="models") return json({models:await availableModels()});
+    if(body.action==="models"){
+      if(!groq)return json({error:"Ключ Groq на сервере не настроен"},503);
+      try{return json({models:await availableModels(),protocol:2});}
+      catch{return json({error:"Список моделей Groq недоступен"},502);}
+    }
     const mempath = "alex_chat_memory?user_id=eq."+uid;
     if(body.action==="memory"){
       if(typeof body.memory!=="string"||bytes(body.memory)>4000) return json({error:"Память слишком большая"},400);
@@ -79,7 +83,9 @@ Deno.serve(async (req:Request) => {
       return json({chats:[...map.values()].reverse(),memory:mem[0]?.memory??""});
     }
     if(body.action!=="chat"||typeof body.thread_id!=="string"||!uuid.test(body.thread_id)||typeof body.prompt!=="string"||!body.prompt.trim()||bytes(body.prompt)>12000) return json({error:"Некорректный запрос"},400);
-    const models=await availableModels();
+    if(!groq)return json({error:"Ключ Groq на сервере не настроен"},503);
+    let models:string[];
+    try{models=await availableModels();}catch{return json({error:"Не удалось подключиться к Groq для проверки моделей"},502);}
     if(!models.length) return json({error:"Сервис временно недоступен"},503);
     const prompt=body.prompt.trim(), thread=body.thread_id, id=crypto.randomUUID();
     let model:string;
@@ -113,10 +119,10 @@ Deno.serve(async (req:Request) => {
         budget+=size;
       }
     } catch {await finish(false);return json({error:"История недоступна"},503);}
-    // Buffer the provider completion and persist it before returning a finite SSE body.
+    // Persist the provider completion before returning JSON or a finite legacy SSE body.
     // Avoid sending partial text that can outlive an upstream/edge disconnect.
-    // Leave time for the database write before Android's 45-second read timeout.
-    const deadline=started+30000;
+    // Leave time for database finalization before the client's read timeout.
+    const deadline=started+60000;
     let answer="", rejectedStatus=0;
     const preferred=model;
     const fallback=models.find(m=>m!==preferred&&m==="llama-3.1-8b-instant")??models.find(m=>m!==preferred);
@@ -166,8 +172,10 @@ Deno.serve(async (req:Request) => {
       console.warn("alex-chat completion save failed");
       return json({error:"Ответ не сохранён. Повторите запрос."},503);
     }
+    if(body.response_format==="json")return json({answer,done:true,model});
     const payload="data: "+JSON.stringify({delta:answer})+"\n\n"+"data: "+JSON.stringify({done:true})+"\n\n";
     console.info("alex-chat completed",model,Date.now()-started);
     return new Response(payload,{headers:{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-transform","X-Accel-Buffering":"no"}});
   }catch{return json({error:"Сервер временно недоступен"},503);}
 });
+
