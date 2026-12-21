@@ -1,0 +1,4 @@
+# Merge this section into existing project's supabase/config.toml only.
+# Auth is enforced in handler via Supabase Auth /user (including asymmetric JWTs).
+[functions.alex-chat]
+verify_jwt = false
