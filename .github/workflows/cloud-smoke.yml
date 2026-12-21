@@ -1,0 +1,53 @@
+name: Cloud gateway smoke test
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-public-2.9.4]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check anonymous auth, all response modes and deletion
+        run: |
+          python3 - <<'PY'
+          import json,re,urllib.request,urllib.error,uuid
+          src=open('android/app/build.gradle.kts').read()
+          root=re.search(r'SUPABASE_URL", "\\"([^"]+)\\""',src).group(1)
+          key=re.search(r'SUPABASE_PUBLIC_KEY", "\\"([^"]+)\\""',src).group(1)
+          def call(path,body,token=None):
+              headers={'apikey':key,'Content-Type':'application/json'}
+              if token: headers['Authorization']='Bearer '+token
+              request=urllib.request.Request(root+path,data=json.dumps(body).encode(),headers=headers)
+              try:
+                  with urllib.request.urlopen(request,timeout=85) as r:
+                      return r.status,r.read().decode(),r.headers.get('Content-Type','')
+              except urllib.error.HTTPError as e:
+                  return e.code,e.read().decode(),e.headers.get('Content-Type','')
+          status,raw,_=call('/auth/v1/signup',{})
+          print('Anonymous auth HTTP',status,flush=True)
+          assert status==200,'Anonymous authentication failed'
+          token=json.loads(raw)['access_token']; path='/functions/v1/alex-chat'
+          thread=str(uuid.uuid4())
+          errors=[]
+          try:
+              for mode in ('fast','smart','auto'):
+                  status,raw,ctype=call(path,{'action':'chat','thread_id':thread,'prompt':'Ответь только: OK','mode':mode,'model':'llama-3.1-8b-instant' if mode!='smart' else 'llama-3.3-70b-versatile','max_tokens':64,'response_format':'json'},token)
+                  print('Chat',mode,'HTTP',status,'type',ctype,flush=True)
+                  if status!=200:
+                      errors.append(mode+': HTTP '+str(status));continue
+                  if 'application/json' in ctype:
+                      data=json.loads(raw)
+                      if not data.get('done') or not data.get('answer'):errors.append(mode+': empty or unfinished')
+                  else:
+                      events=[json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith('data:') and line[5:].strip()!='[DONE]']
+                      if not any(e.get('done') for e in events) or not any(e.get('delta') for e in events):errors.append(mode+': invalid SSE')
+          finally:
+              status,raw,_=call(path,{'action':'delete','thread_id':thread},token)
+              print('Delete test chat HTTP',status,flush=True)
+              if status!=200 or not json.loads(raw).get('ok'):errors.append('Delete failed HTTP '+str(status))
+          assert not errors, '; '.join(errors)
+          PY
