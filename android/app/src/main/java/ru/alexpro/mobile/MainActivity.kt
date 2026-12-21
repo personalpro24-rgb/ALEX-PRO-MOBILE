@@ -11,6 +11,7 @@ import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
+import android.speech.tts.UtteranceProgressListener
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -47,6 +49,7 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.text.BreakIterator
 import java.util.UUID
 import kotlin.math.*
 
@@ -108,6 +111,51 @@ private class History(context:Context){
         for(i in 0..20){val x=size.width*i/20;val factor=1f-abs(i-10)/11f;val h=size.height*(if(active) (.18f+.72f*abs(sin(v+i*.66f)))*factor else .12f+.2f*factor);drawLine(Brush.verticalGradient(listOf(blue,purple)),Offset(x,center.y-h/2),Offset(x,center.y+h/2),3.dp.toPx(),StrokeCap.Round)}
     }
 }
+private val promptIdeas=listOf(
+    "Расскажи интересный факт.", "Как быстрее выучить новое?", "Придумай идею для ужина.",
+    "Почему небо голубое?", "Посоветуй занятие на выходные.", "Как составить план на день?",
+    "Как лучше запоминать информацию?", "Расскажи короткую историю.", "Объясни, что такое искусственный интеллект.",
+    "Как организовать рабочее место?", "Придумай загадку.", "Как начать изучать английский?",
+    "Как устроена Солнечная система?", "Подскажи идею для подарка.", "Как написать красивое поздравление?",
+    "Расскажи о необычных животных.", "Как сэкономить время?", "Придумай название для проекта.",
+    "Как работает интернет?", "Объясни, почему идёт снег.", "Как придумать хороший рассказ?",
+    "Посоветуй простой рецепт.", "Что интересного можно сделать дома?", "Как научиться рисовать?"
+)
+private const val voiceSample="Привет! Я Алекс Про. Расскажите, чем могу вам помочь. Давайте поговорим о чём-нибудь интересном."
+private fun speechChunks(raw:String):List<String>{
+    val cleaned=raw
+        .replace(Regex("""(?is)```.*?```""")," Фрагмент кода. ")
+        .replace(Regex("""\[([^\]]+)]\(https?://[^)]+\)"""),"$1")
+        .replace(Regex("""https?://\S+"""),"ссылка")
+        .replace(Regex("""(?m)^\s*[-*•]\s+"""),"")
+        .replace(Regex("""(?m)^\s*#{1,6}\s*"""),"")
+        .replace(Regex("""[*_\x60~]+"""),"")
+        .replace("ALEX PRO","Алекс Про",ignoreCase=true)
+        .replace(Regex("""[\n\r]+"""),". ")
+        .replace(Regex("""([.!?])\s*\.+"""),"$1 ")
+        .replace(Regex("""\s+""")," ").trim()
+    if(cleaned.isBlank())return emptyList()
+    val iterator=BreakIterator.getSentenceInstance(Locale("ru","RU"))
+    iterator.setText(cleaned)
+    val chunks=mutableListOf<String>()
+    var start=iterator.first()
+    var end=iterator.next()
+    while(end!=BreakIterator.DONE){
+        var sentence=cleaned.substring(start,end).trim()
+        while(sentence.length>700){
+            val cut=sentence.lastIndexOf(' ',700).takeIf{it>300}?:700
+            chunks.add(sentence.substring(0,cut).trim())
+            sentence=sentence.substring(cut).trim()
+        }
+        if(sentence.isNotBlank())chunks.add(sentence)
+        start=end;end=iterator.next()
+    }
+    return chunks
+}
+private fun voiceLabel(v:Voice,index:Int):String {
+    val quality=if(v.quality>=Voice.QUALITY_HIGH)" · высокое качество" else ""
+    return "Голос ${index+1}$quality"
+}
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun LocalAlex(){
     val context=LocalContext.current
@@ -115,8 +163,9 @@ private class History(context:Context){
     val download=remember{ModelDownload(context)}
     val store=remember{History(context)}
     var chats by remember{mutableStateOf(store.read())}
-    var chatId by remember{mutableStateOf(chats.firstOrNull()?.id.orEmpty())}
-    var tab by remember{mutableIntStateOf(1)}
+    var chatId by remember{mutableStateOf("")}
+    var tab by remember{mutableIntStateOf(0)}
+    var suggestions by remember{mutableStateOf(promptIdeas.shuffled().take(4))}
     var ready by remember{mutableStateOf(download.ready)}
     var downloading by remember{mutableStateOf(false)}
     var pct by remember{mutableIntStateOf(0)}
@@ -136,36 +185,78 @@ private class History(context:Context){
     var voices by remember{mutableStateOf<List<Voice>>(emptyList())}
     var selectedVoice by remember{mutableStateOf(voicePrefs.getString("voice","").orEmpty())}
     var showVoices by remember{mutableStateOf(false)}
+    var speechRate by remember{mutableFloatStateOf(voicePrefs.getFloat("rate",.88f).coerceIn(.7f,1.15f))}
+    var speechMessage by remember{mutableStateOf("")}
+    var speaking by remember{mutableStateOf(false)}
+    var speechSession by remember{mutableStateOf("")}
+    var ttsEpoch by remember{mutableIntStateOf(0)}
+    val voiceSettings=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){ttsEpoch++}
     val drawer=rememberDrawerState(DrawerValue.Closed)
     val entries=chats.firstOrNull{it.id==chatId}?.entries.orEmpty()
     val list=rememberLazyListState()
     fun persist(){store.save(chats)}
-    fun newChat(){val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
+    fun newChat(){suggestions=promptIdeas.shuffled().take(4);val id=UUID.randomUUID().toString();chats=listOf(LocalThread(id,"Новый чат",emptyList()))+chats;chatId=id;persist()}
     fun append(id:String,e:Entry){chats=chats.map{if(it.id==id)it.copy(title=if(it.entries.isEmpty()&&e.role=="user")e.text.take(45)else it.title,entries=it.entries+e)else it};persist()}
     fun chooseVoice(v:Voice){
-        if(tts?.setVoice(v)==TextToSpeech.SUCCESS){selectedVoice=v.name;voicePrefs.edit().putString("voice",v.name).apply()}
+        val engine=tts?:return
+        engine.stop();speaking=false;speechSession=""
+        if(engine.setVoice(v)==TextToSpeech.SUCCESS){
+            selectedVoice=v.name;voicePrefs.edit().putString("voice",v.name).putBoolean("voice_v19_selected",true).apply()
+            speechMessage=""
+        }else speechMessage="Этот голос недоступен. Выберите другой."
     }
+    fun stopSpeech(){tts?.stop();speechSession="";speaking=false}
     fun speak(text:String){
         if(text.isBlank())return
         val engine=tts
-        if(!ttsReady||engine==null||voices.none{it.name==selectedVoice}){status="Установите русский голос в настройках телефона.";return}
-        if(engine.speak(text.take(3500),TextToSpeech.QUEUE_FLUSH,null,"alex")==TextToSpeech.ERROR)status="Не удалось озвучить ответ"
+        if(!ttsReady||engine==null||voices.none{it.name==selectedVoice}){speechMessage="Установите русский голос в настройках телефона.";return}
+        stopSpeech();speechMessage=""
+        engine.setSpeechRate(speechRate);engine.setPitch(1f)
+        val chunks=speechChunks(text)
+        if(chunks.isEmpty())return
+        val session=UUID.randomUUID().toString();speechSession=session;speaking=true
+        chunks.forEachIndexed{i,chunk->
+            val result=engine.speak(chunk,if(i==0)TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,null,"$session:$i:${chunks.lastIndex}")
+            if(result==TextToSpeech.ERROR){stopSpeech();speechMessage="Не удалось озвучить ответ. Попробуйте другой голос.";return}
+            if(i<chunks.lastIndex)engine.playSilentUtterance(if(chunk.endsWith(".")||chunk.endsWith("!")||chunk.endsWith("?"))110L else 50L,TextToSpeech.QUEUE_ADD,"pause:$session:$i")
+        }
     }
-    DisposableEffect(Unit){
+    DisposableEffect(ttsEpoch){
         var disposed=false
+        ttsReady=false;voices=emptyList();speaking=false;speechSession=""
         val engine=TextToSpeech(context){code->scope.launch{
             if(!disposed){
                 ttsReady=code==TextToSpeech.SUCCESS
                 if(ttsReady){
                     val current=tts
                     current?.language=Locale("ru","RU")
-                    voices=runCatching{current?.voices.orEmpty().filter{it.locale.language=="ru"&&!it.isNetworkConnectionRequired&&!it.features.orEmpty().contains("notInstalled")}.sortedWith(compareByDescending<Voice>{it.quality}.thenBy{it.name})}.getOrDefault(emptyList())
-                    val chosen=voices.firstOrNull{it.name==selectedVoice}?:voices.firstOrNull{it.name==current?.voice?.name}?:voices.firstOrNull()
-                    if(chosen!=null)chooseVoice(chosen)
-                }
+                    voices=runCatching{current?.voices.orEmpty().filter{it.locale.language=="ru"&&!it.features.orEmpty().contains("notInstalled")}.sortedWith(compareByDescending<Voice>{it.quality}.thenBy{it.isNetworkConnectionRequired}.thenBy{it.name})}.getOrDefault(emptyList())
+                    val remembered=if(voicePrefs.getBoolean("voice_v19_selected",false))voices.firstOrNull{it.name==selectedVoice} else null
+                    val chosen=remembered?:voices.firstOrNull{!it.isNetworkConnectionRequired}
+                    if(chosen!=null&&current?.setVoice(chosen)==TextToSpeech.SUCCESS){
+                        selectedVoice=chosen.name
+                        voicePrefs.edit().putString("voice",chosen.name).putBoolean("voice_v19_selected",true).apply()
+                    }else if(chosen==null){selectedVoice=""}
+                    current?.setOnUtteranceProgressListener(object:UtteranceProgressListener(){
+                        override fun onStart(id:String?){}
+                        override fun onDone(id:String?){scope.launch{
+                            val fields=id.orEmpty().split(":")
+                            if(fields.size==3&&fields[0]==speechSession&&fields[1]==fields[2]){speaking=false;speechSession=""}
+                        }}
+                        @Deprecated("Android legacy callback")
+                        override fun onError(id:String?){scope.launch{
+                            if(!disposed&&speechSession.isNotBlank()&&id.orEmpty().startsWith("$speechSession:")){
+                                stopSpeech();speechMessage="Ошибка озвучивания. Проверьте интернет или выберите другой голос."
+                            }
+                        }}
+                    })
+                }else speechMessage="Голосовой движок недоступен."
             }
         }};tts=engine
-        onDispose{disposed=true;engine.stop();engine.shutdown();recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
+        onDispose{disposed=true;engine.stop();engine.shutdown()}
+    }
+    DisposableEffect(Unit){
+        onDispose{recognizer?.cancel();recognizer?.destroy();if(generating)runCatching{OfflineEngine.nativeStop()};download.cancel()}
     }
     fun startDownload(){if(downloading||ready)return;downloading=true;pct=0;status="Загрузка файлов…";loadingJob=scope.launch{
         try{download.download{p,s->scope.launch{pct=p;status=s}};ready=download.ready;status=""}
@@ -180,7 +271,7 @@ private class History(context:Context){
         val id=chatId;val old=chats.first{it.id==id}.entries.takeLast(if(mode=="Умно")8 else 4)
         append(id,Entry("user",q));input="";partial="";generating=true;status="ALEX PRO думает…"
         val prompt=buildString{
-            append("<|im_start|>system\nТы ALEX PRO, полезный ИИ-помощник. Отвечай на русском, ясно и без повторов. Если не знаешь ответ, скажи об этом.<|im_end|>\n")
+            append("<|im_start|>system\nТы ALEX PRO, полезный ИИ-помощник. Отвечай на русском, ясно и без повторов. Если не знаешь ответ, скажи об этом. "+(if(aloud)"Пиши простыми короткими предложениями, без таблиц и оформления. " else "")+"<|im_end|>\n")
             old.forEach{append("<|im_start|>"+it.role+"\n"+it.text.take(400).replace("<|","‹|")+"<|im_end|>\n")}
             append("<|im_start|>user\n"+q.take(1800).replace("<|","‹|")+"<|im_end|>\n<|im_start|>assistant\n")
         }
@@ -197,7 +288,7 @@ private class History(context:Context){
     fun stopVoice(){recognizer?.cancel();recognizer?.destroy();recognizer=null;listen=false}
     fun startVoice(){
         if(!ready||generating||listen)return
-        tts?.stop();voiceResult=""
+        stopSpeech();voiceResult=""
         try{
             val onDevice=Build.VERSION.SDK_INT>=31&&SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
             if(!onDevice){status="Распознавание речи недоступно. Установите русский язык в настройках телефона.";return}
@@ -233,6 +324,17 @@ private class History(context:Context){
             },bottomBar={
                 Column(Modifier.navigationBarsPadding().imePadding()){
                     if(tab==0&&ready){
+                        if(entries.isEmpty()&&!generating&&input.isBlank()){
+                            Row(Modifier.fillMaxWidth().padding(start=14.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically){
+                                Text("Попробуйте спросить",color=sub,fontSize=13.sp,modifier=Modifier.weight(1f))
+                                TextButton(onClick={suggestions=promptIdeas.filterNot{it in suggestions}.shuffled().take(4)}){Text("Другие ↻",fontSize=12.sp)}
+                            }
+                            LazyRow(contentPadding=PaddingValues(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                                items(suggestions){q->
+                                    OutlinedButton(onClick={send(q)},shape=RoundedCornerShape(14.dp),modifier=Modifier.widthIn(max=230.dp),enabled=!listen){Text(q,maxLines=2,fontSize=13.sp)}
+                                }
+                            }
+                        }
                         Row(Modifier.padding(horizontal=12.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically){
                             OutlinedTextField(input,{input=it.take(1800)},modifier=Modifier.weight(1f),placeholder={Text("Спроси ALEX PRO…")},maxLines=4,enabled=!generating,shape=RoundedCornerShape(24.dp))
                             Spacer(Modifier.width(8.dp))
@@ -265,17 +367,17 @@ private class History(context:Context){
                     }else if(tab==1){
                         Column(Modifier.fillMaxSize().padding(horizontal=20.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Spacer(Modifier.weight(.35f))
-                            Orb(generating||listen,Modifier.fillMaxWidth().weight(2.3f))
-                            Text(if(listen)"Слушаю…" else if(generating)"Думаю…" else "Готов к разговору",fontSize=23.sp,fontWeight=FontWeight.SemiBold)
-                            Text(if(voiceResult.isNotBlank())voiceResult else status,color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(8.dp))
+                            Orb(generating||listen||speaking,Modifier.fillMaxWidth().weight(2.3f))
+                            Text(if(listen)"Слушаю…" else if(generating)"Думаю…" else if(speaking)"Говорю…" else "Готов к разговору",fontSize=23.sp,fontWeight=FontWeight.SemiBold)
+                            Text(if(speechMessage.isNotBlank())speechMessage else if(voiceResult.isNotBlank())voiceResult else status,color=sub,textAlign=TextAlign.Center,modifier=Modifier.padding(8.dp))
                             if(partial.isNotBlank())Text(partial.takeLast(250),maxLines=4,color=Color.White,textAlign=TextAlign.Center)
-                            Wave(generating||listen)
+                            Wave(generating||listen||speaking)
                             Row(Modifier.fillMaxWidth().padding(vertical=12.dp),horizontalArrangement=Arrangement.SpaceEvenly,verticalAlignment=Alignment.CenterVertically){
                                 FilledTonalIconButton(onClick={tab=0},modifier=Modifier.size(48.dp)){Text("⌨",fontSize=22.sp)}
                                 Button(onClick={if(generating)OfflineEngine.nativeStop()else mic()},modifier=Modifier.size(76.dp),shape=CircleShape,colors=ButtonDefaults.buttonColors(containerColor=purple,contentColor=Color.White),contentPadding=PaddingValues(0.dp)){Text(if(generating||listen)"■" else "🎙",fontSize=27.sp)}
                                 FilledTonalIconButton(onClick={tab=2},modifier=Modifier.size(48.dp)){Text("⚙",fontSize=22.sp)}
                             }
-                            if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
+                            if(speaking)TextButton(onClick={stopSpeech()}){Text("Остановить озвучивание")} else if(entries.any{it.role=="assistant"} && !generating)TextButton(onClick={speak(entries.last{it.role=="assistant"}.text)}){Text("Озвучить последний ответ")}
                             Spacer(Modifier.weight(.25f))
                         }
                     }else if(tab==0){
@@ -295,31 +397,39 @@ private class History(context:Context){
                                 Text("Голос ALEX PRO",fontWeight=FontWeight.SemiBold)
                                 val index=voices.indexOfFirst{it.name==selectedVoice}
                                 if(voices.isNotEmpty()){
-                                    OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating){Text(if(index>=0)"Голос ${index+1}  ▾" else "Выбрать голос")}
-                                    TextButton(onClick={speak("Привет! Я ALEX PRO. Чем могу помочь?")},enabled=index>=0&&!listen&&!generating){Text("Прослушать голос")}
+                                    OutlinedButton(onClick={showVoices=true},modifier=Modifier.fillMaxWidth(),enabled=!listen&&!generating){Text(if(index>=0)voiceLabel(voices[index],index)+"  ▾" else "Выбрать голос")}
+                                    if(index>=0&&voices[index].isNetworkConnectionRequired)Text("Для этого голоса нужен интернет. Текст передаётся службе озвучивания.",color=sub,fontSize=12.sp)
+                                    TextButton(onClick={if(speaking)stopSpeech()else speak(voiceSample)},enabled=index>=0&&!listen&&!generating){Text(if(speaking)"Остановить" else "Прослушать голос")}
+                                    Text("Скорость речи · ${(speechRate*100).roundToInt()}%",color=sub)
+                                    Slider(value=speechRate,onValueChange={speechRate=it;voicePrefs.edit().putFloat("rate",it).apply()},valueRange=.7f..1.15f,enabled=!speaking)
+                                    if(speechMessage.isNotBlank())Text(speechMessage,color=sub,fontSize=13.sp)
                                 }else{
                                     Text(if(!ttsReady)"Подготовка голосов…" else "Русские голоса недоступны на устройстве.",color=sub)
                                 }
-                                TextButton(onClick={runCatching{context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))}.onFailure{status="Откройте настройки синтеза речи телефона"}}){Text("Настройки голосов телефона")}
+                                TextButton(onClick={runCatching{voiceSettings.launch(Intent("com.android.settings.TTS_SETTINGS"))}.onFailure{speechMessage="Откройте настройки синтеза речи телефона"}}){Text("Настройки голосов телефона")}
                             }
                             item{Text("Режим ответа",fontWeight=FontWeight.SemiBold);Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Авто","Быстро","Умно").forEach{m->FilterChip(m==mode,{mode=m},{Text(m)},enabled=!generating)}}}
-                            item{Button(onClick={context.startActivity(Intent(context,RemoteActivity::class.java))},enabled=!generating&&!listen,modifier=Modifier.fillMaxWidth()){Text("Подключиться к компьютеру")}}
-                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 1.8.0\nСоздатель проекта: Юрий",color=sub)}
+                            item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO 1.9.0\nСоздатель проекта: Юрий",color=sub)}
                         }
                     }
                 }
             }
         }
         if(showVoices)AlertDialog(onDismissRequest={showVoices=false},title={Text("Выбор голоса")},text={
-            LazyColumn(Modifier.heightIn(max=320.dp)){
+            LazyColumn(Modifier.heightIn(max=340.dp)){
+                item{Text("Голоса через интернет передают текст службе озвучивания.",color=sub,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))}
                 items(voices.size){i->val v=voices[i]
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        RadioButton(selected=v.name==selectedVoice,onClick={chooseVoice(v);showVoices=false})
-                        TextButton(onClick={chooseVoice(v);showVoices=false}){Text("Голос ${i+1}")}
+                        RadioButton(selected=v.name==selectedVoice,onClick={chooseVoice(v)})
+                        Column(Modifier.weight(1f)){
+                            Text(voiceLabel(v,i),fontSize=14.sp)
+                            Text(if(v.isNetworkConnectionRequired)"Через интернет" else "На телефоне",color=sub,fontSize=11.sp)
+                        }
+                        TextButton(onClick={chooseVoice(v);if(selectedVoice==v.name)speak(voiceSample)}){Text("▶",fontSize=17.sp)}
                     }
                 }
             }
-        },confirmButton={TextButton(onClick={showVoices=false}){Text("Закрыть")}})
+        },confirmButton={TextButton(onClick={showVoices=false}){Text("Готово")}})
     }
 }
 @Composable private fun Bubble(m:Entry){
