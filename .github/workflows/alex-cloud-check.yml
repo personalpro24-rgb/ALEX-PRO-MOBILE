@@ -1,0 +1,33 @@
+name: ALEX PRO cloud checks (no release)
+on:
+  push:
+    branches: [alex-chat-cloud]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test tests/alex-chat.test.mjs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Extract existing sources and overlay cloud client
+        run: |
+          unzip -q ALEX-PRO-MOBILE-1.0-SOURCE.zip -d mobile-source
+          cp -a cloud-android/. mobile-source/android/
+      - name: Compile Android (no signing or publication)
+        working-directory: mobile-source/android
+        env:
+          ALEX_SUPABASE_URL: https://example.supabase.co
+          ALEX_SUPABASE_PUBLISHABLE_KEY: sb_publishable_compile_only
+        run: gradle :app:compileDebugKotlin :app:assembleRelease
