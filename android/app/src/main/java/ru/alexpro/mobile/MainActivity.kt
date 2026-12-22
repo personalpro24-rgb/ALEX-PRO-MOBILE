@@ -227,6 +227,11 @@ private fun speechChunks(raw:String):List<String>{
     var input by remember{mutableStateOf("")}
     val cloudPrefs=remember{context.getSharedPreferences("alex_cloud",Context.MODE_PRIVATE)}
     val groq=remember{GroqEngine(context)}
+    var memoryOpen by remember{mutableStateOf(false)}
+    var memoryText by remember{mutableStateOf("")}
+    var memoryEnabled by remember{mutableStateOf(true)}
+    var memoryBusy by remember{mutableStateOf(false)}
+    var memoryStatus by remember{mutableStateOf("")}
     var mode by remember{mutableStateOf(cloudPrefs.getString("speed","Авто") ?: "Авто")}
     val stopped=remember{AtomicBoolean(false)}
     fun chooseMode(value:String){mode=value;cloudPrefs.edit().putString("speed",value).apply()}
@@ -551,6 +556,12 @@ private fun speechChunks(raw:String):List<String>{
                                 if(updateFile!=null)Button(onClick={installUpdate()},enabled=!updateBusy){Text("Установить обновление")}
                                 else OutlinedButton(onClick={checkUpdates(true)},enabled=!updateBusy){Text("Проверить обновления")}
                             }
+                            item{
+                                Text("Память",fontWeight=FontWeight.SemiBold)
+                                Text("Запоминает отдельные факты между чатами.",color=sub,fontSize=13.sp)
+                                OutlinedButton(enabled=!memoryBusy&&!generating&&!listen,onClick={scope.launch{memoryBusy=true;memoryStatus="";try{val data=withContext(Dispatchers.IO){groq.getMemory()};memoryText=data.optString("memory");memoryEnabled=data.optBoolean("enabled",true);memoryOpen=true}catch(e:Exception){memoryStatus=GroqEngine.describe(e)}finally{memoryBusy=false}}}){Text("Управление памятью")}
+                                if(memoryStatus.isNotBlank())Text(memoryStatus,color=sub)
+                            }
                             item{if(deleteStatus.isNotBlank())Text(deleteStatus,color=sub,fontSize=12.sp);TextButton(onClick={deleteAll=true},enabled=chats.isNotEmpty()&&!generating&&!listen){Text("Удалить все чаты")}}
                             item{Text("О приложении",fontWeight=FontWeight.SemiBold);Text("ALEX PRO $appVersion",color=sub);TextButton(onClick={context.startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://t.me/the_real_aleksandrovich")))}){Text("Создатель: Юрий · AlexProApps")};TextButton(onClick={showPrivacy=true}){Text("Конфиденциальность")}}
                         }
@@ -558,6 +569,13 @@ private fun speechChunks(raw:String):List<String>{
                 }
             }
         }
+        if(memoryOpen)AlertDialog(onDismissRequest={if(!memoryBusy)memoryOpen=false},title={Text("Долговременная память")},text={Column{
+            Row(verticalAlignment=Alignment.CenterVertically){Text("Включить память",Modifier.weight(1f));Switch(memoryEnabled,{memoryEnabled=it},enabled=!memoryBusy)}
+            Text("Отключение удалит сохранённые заметки. История чатов останется.",fontSize=12.sp,color=sub)
+            OutlinedTextField(value=memoryText,onValueChange={if(it.toByteArray(Charsets.UTF_8).size<=3900)memoryText=it},enabled=memoryEnabled&&!memoryBusy,minLines=3,maxLines=6,label={Text("Сохранённые факты")})
+            TextButton(enabled=!memoryBusy,onClick={memoryText=""}){Text("Очистить память")}
+            if(memoryStatus.isNotBlank())Text(memoryStatus,color=sub)
+        }},confirmButton={TextButton(enabled=!memoryBusy,onClick={scope.launch{memoryBusy=true;try{withContext(Dispatchers.IO){groq.saveMemory(memoryText,memoryEnabled)};memoryOpen=false;memoryStatus="Память сохранена"}catch(e:Exception){memoryStatus=GroqEngine.describe(e)}finally{memoryBusy=false}}}){Text("Сохранить")}},dismissButton={TextButton(enabled=!memoryBusy,onClick={memoryOpen=false}){Text("Отмена")}})
         if(updateDialog)AlertDialog(onDismissRequest={updateDialog=false},title={Text(if(updateFile!=null)"Доступно обновление" else "Обновления")},text={Text(if(updateFile!=null)"ALEX PRO "+availableUpdate?.version+"\n"+updateText else updateText)},confirmButton={TextButton(onClick={if(updateFile!=null)installUpdate() else updateDialog=false}){Text(if(updateFile!=null)"Установить" else "OK")}},dismissButton={if(updateFile!=null)TextButton(onClick={updateDialog=false}){Text("Позже")}})
         if(deleteTarget!=null||deleteAll)AlertDialog(onDismissRequest={deleteTarget=null;deleteAll=false},title={Text(if(deleteAll)"Удалить все чаты?" else "Удалить чат?")},text={Text("История сразу исчезнет с устройства. Если сервер недоступен, удаление будет повторено автоматически.")},confirmButton={TextButton(onClick={deleteChats(if(deleteAll)null else deleteTarget)},colors=ButtonDefaults.textButtonColors(contentColor=Color(0xFFFF7777))){Text("Удалить")}},dismissButton={TextButton(onClick={deleteTarget=null;deleteAll=false},colors=ButtonDefaults.textButtonColors(contentColor=blue)){Text("Отмена")}})
 

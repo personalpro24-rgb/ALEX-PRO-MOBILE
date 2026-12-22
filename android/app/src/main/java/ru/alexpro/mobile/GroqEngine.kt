@@ -109,6 +109,10 @@ internal class GroqEngine(context: Context) {
         if (stopped()) error("Генерация остановлена")
         return execute(true)
     }
+    fun getMemory(): JSONObject = open(JSONObject().put("action","memory_get"),track=false).use { r -> checkResponse(r); JSONObject(r.body?.string() ?: "{}") }
+    fun saveMemory(value: String, enabled: Boolean) {
+        open(JSONObject().put("action","memory").put("memory",if(enabled)value else "__ALEX_MEMORY_DISABLED__"),track=false).use { r -> checkResponse(r); check(JSONObject(r.body?.string() ?: "{}").optBoolean("ok")) }
+    }
     fun deleteChats(thread: String?) {
         val payload=JSONObject().put("action","delete")
         if(thread!=null)payload.put("thread_id",thread)
