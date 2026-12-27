@@ -13,6 +13,7 @@ import android.speech.RecognizerIntent
 import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -468,15 +469,16 @@ private fun speechChunks(raw:String):List<String>{
     }
     LaunchedEffect(entries.size,partial){if(tab==0&&(entries.isNotEmpty()||partial.isNotBlank()))runCatching{list.scrollToItem((entries.size-1+if(partial.isNotBlank())1 else 0).coerceAtLeast(0))}}
     MaterialTheme(colorScheme=darkColorScheme(primary=blue,secondary=purple,background=space,surface=surface,onSurface=Color.White)){
-        ModalNavigationDrawer(drawerState=drawer,gesturesEnabled=!generating&&!listen,drawerContent={
+        ModalNavigationDrawer(drawerState=drawer,gesturesEnabled=true,drawerContent={
             ModalDrawerSheet(drawerContainerColor=surface){
-                Row(Modifier.padding(20.dp)){Brand()}
+                Row(Modifier.fillMaxWidth().padding(20.dp),verticalAlignment=Alignment.CenterVertically){Brand();Spacer(Modifier.weight(1f));TextButton(onClick={scope.launch{drawer.close()}}){Text("Закрыть ✕")}}
                 Button(onClick={newChat();tab=0;scope.launch{drawer.close()}},enabled=!generating&&!listen,modifier=Modifier.padding(14.dp)){Text("+ Новый чат")}
                 LazyColumn(Modifier.weight(1f)){items(chats){c->Row(verticalAlignment=Alignment.CenterVertically){NavigationDrawerItem(label={Text(c.title,maxLines=2)},selected=c.id==chatId,onClick={if(!generating&&!listen){chatId=c.id;tab=0;scope.launch{drawer.close()}}},modifier=Modifier.weight(1f));IconButton(onClick={deleteTarget=c},enabled=!generating&&!listen){Text("✕")}}}}
                 if(deleteStatus.isNotBlank())Text(deleteStatus,color=sub,fontSize=12.sp,modifier=Modifier.padding(14.dp))
                 TextButton(onClick={tab=2;scope.launch{drawer.close()}}){Text("Настройки")}
             }
         }){
+            BackHandler(enabled=drawer.isOpen){scope.launch{drawer.close()}}
             Scaffold(containerColor=space,topBar={
                 TopAppBar(title={Brand()},navigationIcon={TextButton(onClick={scope.launch{drawer.open()}}){Text("☰",fontSize=22.sp)}},colors=TopAppBarDefaults.topAppBarColors(containerColor=space))
             },bottomBar={
