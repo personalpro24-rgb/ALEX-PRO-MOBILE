@@ -69,3 +69,7 @@ on the existing Windows build environment. Install over 3.1 with the same
 local signing key. Test a new/existing session, text and voice, history,
 delete, memory and auto-update on affected Wi-Fi (with/without VPN) and
 mobile data. Report exact stage if an affected network still fails.
+
+### Publication follow-up
+
+3.2.0 uses versionCode 33 instead of 32 to avoid an equal-code collision with locally built 3.1.5 installations (which may already carry code 32). Rebuild, install/test with the existing local signing key, then explicitly enable the first publication if rotation is required. Do not remove the installed app on signature mismatch. The current public reference is v3.1.4; publication must produce v3.2.0 with ALEX-PRO-Mobile-33.apk and version.json. No key change or GitHub Actions.
