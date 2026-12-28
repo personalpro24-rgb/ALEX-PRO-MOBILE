@@ -3,7 +3,6 @@ package ru.alexpro.mobile
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 /** Only publish a complete reply; a partial SSE or malformed JSON is recoverable. */
 internal object CloudReply {
@@ -13,12 +12,9 @@ internal object CloudReply {
     fun decode(response: Response, stopped: () -> Boolean): String? {
         val body=response.body ?: throw IOException("Empty reply")
         val source=body.source()
-        // Once headers arrive, the complete response is already available on the server.
-        // Do not wait another full model timeout for a broken response body.
-        // Okio in-memory/test sources use Timeout.NONE, which rejects timeout() calls.
-        // Real network sources still receive a bounded read timeout.
-        val bodyTimeout = source.timeout()
-        if (bodyTimeout !== okio.Timeout.NONE) bodyTimeout.timeout(12,TimeUnit.SECONDS)
+        // The OkHttp client owns connect/read/call deadlines. Do not mutate the
+        // response body's Source timeout here: in-memory and wrapped sources may
+        // expose Timeout.NONE or a delegating timeout that rejects local changes.
         val type=response.header("Content-Type").orEmpty()
         if(type.contains("application/json",ignoreCase=true)){
             val buffer=okio.Buffer()
