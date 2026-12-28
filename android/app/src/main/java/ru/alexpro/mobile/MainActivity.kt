@@ -354,7 +354,7 @@ private fun speechChunks(raw:String):List<String>{
         if(chatId.isEmpty()||chats.none{it.id==chatId})newChat()
         val id=chatId;val speed=mode
         stopped.set(false)
-        append(id,Entry("user",q));input="";partial="";generating=true;status="Думаю…"
+        append(id,Entry("user",q));input="";partial="";generating=true;status="Подключаюсь…"
         val stream=if(aloud)Channel<String>(Channel.UNLIMITED) else null
         val chosen=selectedVoice
         val rate=speechRate
@@ -395,7 +395,7 @@ private fun speechChunks(raw:String):List<String>{
             try{
                 withContext(Dispatchers.IO){
                     val buffer=StringBuilder()
-                    groq.stream(GroqEngine.requestMode(speed),id,q,if(fromVoice)512 else if(speed=="Быстро")1024 else 2048,fromVoice,{stopped.get()}){delta->
+                    groq.stream(GroqEngine.requestMode(speed),id,q,if(fromVoice)512 else if(speed=="Быстро")1024 else 2048,fromVoice,{stopped.get()},progress={phase->scope.launch{if(generating&&!stopped.get()&&chatId==id&&partial.isBlank())status=phase}}){delta->
                         buffer.append(delta);publish(buffer.toString())
                     }
                 }
@@ -664,3 +664,4 @@ private fun formattedAnswer(raw:String)=buildAnnotatedString{
         }
     }
 }
+

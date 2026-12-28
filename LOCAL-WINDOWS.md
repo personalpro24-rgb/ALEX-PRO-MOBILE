@@ -42,3 +42,30 @@ test thread. Offline tests also cover provider failure/fallback, memory fact
 storage, weather/news and a legacy client. The earlier intermittent phone
 timeout could not be reproduced. Run local Android unit tests and release
 assembly on the PC before publication; no GitHub Actions are required.
+
+### 3.2.0 — Wi-Fi transport recovery
+
+Observed: on the affected phone an auth signup reached Supabase (HTTP 200)
+but no subsequent alex-chat call appeared in the inspected logs; other
+users report the same Wi-Fi/mobile distinction. From the available test
+network, DNS A records resolved (no AAAA returned) and HTTPS auth health
+returned 200 with HTTP/1.1 and HTTP/2. This does not isolate the affected
+Wi-Fi routing, DNS, IPv6, TLS or HTTP fault.
+
+Android now prefers HTTP/1.1 with IPv4-first **system** DNS for Wi-Fi/VPN,
+retaining IPv6 candidates. Cellular defaults to standard negotiation.
+Independent connection pools, network-change eviction and one alternate
+transport retry for pre-send failures or server-confirmed chat recovery
+avoid unsafe duplicate POSTs. Both transports use the original HTTPS host,
+Android's routing/VPN and normal certificate/hostname verification.
+No hardcoded addresses, external resolver, proxy relay, signing or
+updater change. The working transport is remembered only on the current
+network. Authorization requests are not blindly repeated after transmission.
+Error messages show DNS/TCP/TLS/HTTP stage, and the chat/voice UI shows
+connection progress. Cancel also stops an in-flight authorization request.
+
+Before release, run `gradle -p android :app:testDebugUnitTest :app:assembleRelease`
+on the existing Windows build environment. Install over 3.1 with the same
+local signing key. Test a new/existing session, text and voice, history,
+delete, memory and auto-update on affected Wi-Fi (with/without VPN) and
+mobile data. Report exact stage if an affected network still fails.
