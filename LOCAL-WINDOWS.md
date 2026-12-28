@@ -29,8 +29,16 @@ Run the offline server test on Node 24:
 The Android client retries once only when safe; on legacy server deployments
 that cannot confirm request state it does not blindly repeat ambiguous requests.
 
-2026-12-28: anonymous auth, model listing and a short fast chat on the
-existing deployed service succeeded (HTTP 200); active allowed models were
-GPT-OSS 20B and 120B. The exact cause of the earlier intermittent client timeout
-was not reproduced. The updated server has not yet been deployed; admin login
-is required. Run local Android unit tests and release assembly on the PC before publication.
+2026-12-28: the merged function was deployed to the existing Supabase
+project without changing authentication, secrets, database schema, or other
+functions. The live deployment already contained Tavily search, verified
+news, Open-Meteo weather and automatic memory; these features are retained.
+The previous deployed source was backed up separately before replacement.
+
+Live smoke tests passed: anonymous auth, active model list (GPT-OSS 20B and
+120B), fast/auto/smart response, same-request replay, request_status,
+memory_get, exact 3-turn history (no duplicates), and deletion of the isolated
+test thread. Offline tests also cover provider failure/fallback, memory fact
+storage, weather/news and a legacy client. The earlier intermittent phone
+timeout could not be reproduced. Run local Android unit tests and release
+assembly on the PC before publication; no GitHub Actions are required.
