@@ -1,5 +1,5 @@
 import os, pathlib, hashlib, json, urllib.request, time, tempfile
-from concurrent.futures import ThreadPoolExecutor
+import http.client
 import numpy as np
 import sherpa_onnx
 import soundfile as sf
@@ -11,12 +11,77 @@ model.mkdir(exist_ok=True)
 base="https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/cca5a0e6c96e1d2c720986bf7e75fcc81dee3ae4/"
 files=["duration_predictor.int8.onnx","text_encoder.int8.onnx","vector_estimator.int8.onnx","vocoder.int8.onnx","tts.json","unicode_indexer.bin","voice.bin"]
 def fetch(name):
-    import subprocess
-    subprocess.run(["curl.exe" if os.name == "nt" else "curl","--retry","3","-fsSL",base+name,"-o",str(model/name)],check=True)
-    b=(model/name).read_bytes()
-    return {"name":name,"size":len(b),"sha":hashlib.sha256(b).hexdigest()}
-with ThreadPoolExecutor(max_workers=4) as pool:
-    entries=list(pool.map(fetch,files))
+    import shutil, subprocess
+    target = model / name
+    receipt = model / (name + ".verified.json")
+    partial = model / (name + ".part")
+    def describe(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return {"name": name, "size": path.stat().st_size, "sha": digest.hexdigest()}
+    # Only reuse downloads from this exact pinned model revision.
+    if target.is_file() and receipt.is_file():
+        try:
+            entry = describe(target)
+            if entry["size"] > 0 and json.loads(receipt.read_text(encoding="utf-8")) == {"url": base + name, "entry": entry}:
+                print(f"Cached: {name}", flush=True)
+                return entry
+        except (OSError, ValueError):
+            pass
+    url = base + name
+    def python_download():
+        # urllib honors the Windows Internet Settings proxy and HTTPS_PROXY.
+        req = urllib.request.Request(url, headers={"User-Agent": "ALEX-PRO-LocalBuild/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as response, partial.open("wb") as out:
+            shutil.copyfileobj(response, out, length=1024 * 1024)
+            expected = response.headers.get("Content-Length")
+            if expected and out.tell() != int(expected):
+                raise OSError("Incomplete download")
+    def curl_download():
+        subprocess.run(["curl.exe" if os.name == "nt" else "curl", "--http1.1",
+                        "--connect-timeout", "30", "--max-time", "180", "--retry", "1",
+                        "-fLsS", url, "-o", str(partial)], check=True)
+    def windows_download():
+        env = os.environ.copy()
+        env["ALEX_MODEL_URL"] = url
+        env["ALEX_MODEL_OUT"] = str(partial)
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; "
+                        "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; "
+                        "Invoke-WebRequest -UseBasicParsing -Uri $env:ALEX_MODEL_URL -OutFile $env:ALEX_MODEL_OUT -TimeoutSec 180"],
+                       env=env, check=True, timeout=240)
+    methods = [("Python HTTPS", python_download), ("curl HTTP/1.1", curl_download)]
+    if os.name == "nt":
+        methods.append(("Windows HTTPS", windows_download))
+    errors = []
+    for label, download in methods:
+        try:
+            partial.unlink(missing_ok=True)
+            print(f"Downloading {name} via {label}", flush=True)
+            download()
+            result = describe(partial)
+            if not 0 < result["size"] < 200_000_000:
+                raise OSError("Unexpected file size")
+            # Refuse HTML error pages and Git LFS pointer text.
+            with partial.open("rb") as stream:
+                prefix = stream.read(256).lstrip().lower()
+            if prefix.startswith((b"<!doctype html", b"<html", b"version https://git-lfs.github.com/spec/")):
+                raise OSError("Response is not model data")
+            partial.replace(target)
+            receipt.write_text(json.dumps({"url": url, "entry": result}), encoding="utf-8")
+            print(f"Downloaded {name}: {result['size']} bytes", flush=True)
+            return result
+        except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+            errors.append(f"{label}: {exc}")
+            print(f"Download failed for {name}: {label}: {exc}", flush=True)
+        finally:
+            partial.unlink(missing_ok=True)
+    raise RuntimeError(f"Unable to download {name}. Check Windows-wide VPN/proxy, including Hugging Face model storage. " + " | ".join(errors))
+
+# Sequential requests avoid overloading VPN connections; successful downloads are cached.
+entries = [fetch(name) for name in files]
 assert 130_000_000 < sum(x["size"] for x in entries) < 160_000_000
 (root/"manifest.json").write_text(json.dumps({"base":base,"files":entries}),encoding="utf-8")
 fetch("LICENSE")
