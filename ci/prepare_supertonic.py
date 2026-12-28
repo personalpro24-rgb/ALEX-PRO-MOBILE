@@ -1,4 +1,4 @@
-import os, pathlib, hashlib, json, urllib.request, time
+import os, pathlib, hashlib, json, urllib.request, time, tempfile
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import sherpa_onnx
@@ -6,13 +6,13 @@ import soundfile as sf
 
 root=pathlib.Path("android/app/src/main/assets/neural")
 root.mkdir(parents=True,exist_ok=True)
-model=pathlib.Path("/tmp/alex-supertonic")
+model=pathlib.Path(tempfile.gettempdir()) / "alex-supertonic"
 model.mkdir(exist_ok=True)
 base="https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/cca5a0e6c96e1d2c720986bf7e75fcc81dee3ae4/"
 files=["duration_predictor.int8.onnx","text_encoder.int8.onnx","vector_estimator.int8.onnx","vocoder.int8.onnx","tts.json","unicode_indexer.bin","voice.bin"]
 def fetch(name):
     import subprocess
-    subprocess.run(["curl","--retry","3","-fsSL",base+name,"-o",str(model/name)],check=True)
+    subprocess.run(["curl.exe" if os.name == "nt" else "curl","--retry","3","-fsSL",base+name,"-o",str(model/name)],check=True)
     b=(model/name).read_bytes()
     return {"name":name,"size":len(b),"sha":hashlib.sha256(b).hexdigest()}
 with ThreadPoolExecutor(max_workers=4) as pool:
