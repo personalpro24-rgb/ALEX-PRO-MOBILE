@@ -15,8 +15,8 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "SUPABASE_URL", "\"https://xomrrnbupctoqsnyport.supabase.co\"")
         buildConfigField("String", "SUPABASE_PUBLIC_KEY", "\"sb_publishable_ghZfc_5KbYXRwUaH6-VdUg_XVEzgAyI\"")
-        versionCode = 28
-        versionName = "3.1.1"
+        versionCode = 32
+        versionName = "3.2.0"
     }
     packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }
     buildTypes { release { isMinifyEnabled = false } }
@@ -38,4 +38,5 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
+
 

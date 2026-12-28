@@ -1,3 +1,36 @@
 # Local Windows builds
 
 This branch is derived from release-3.1, with no GitHub Actions workflows. Use GitHub PRO Desktop integration for ALEX PRO MOBILE. Android project: `android/`. JDK 17, Gradle 8.9, Android SDK 35, build-tools 35, Python 3.11. The APK signature key is created and stored on the Windows PC, not in GitHub. Releases must contain `ALEX-PRO-Mobile-<code>.apk` and `version.json`, tag `v<version>`. Never delete the installed app until its chat data is backed up; a new signing key cannot upgrade the old signature in place. Groq/Supabase configuration is unchanged.
+
+
+## 3.2.0 — stability update
+
+Android build remains `android/` on branch `local-windows` (no Actions).
+The existing local signing configuration is not changed. Do not generate a
+second key or uninstall the current app. The desktop auto-publisher still
+checks the APK signature and generates the same release manifest.
+
+**Before publishing Android 3.2.0:** deploy the updated
+`supabase/functions/alex-chat/index.ts` to the existing Supabase Edge Function
+`alex-chat`. Keep the existing function authorization configuration and
+secrets, the existing service-role access, tables and RPCs. No new SQL
+migration or key rotation is required. Back up the current deployed code first.
+The function uses existing `alex_chat_requests` / `alex_chat_turns` columns
+and `alex_chat_reserve` / `alex_chat_finish_usage` RPCs. Verify they are present
+in the deployed project before deployment.
+
+Live smoke check before release: anonymous authentication, list models,
+fast/auto/smart chat, request_status and replay with the same request_id,
+memory_get, and delete an isolated test thread. Verify both history and one
+stored turn after replay. Check logs for a provider failure/busy/limit response.
+Never use a real user's conversation for testing.
+Run the offline server test on Node 24:
+`node --experimental-strip-types supabase/tests/alex-chat.test.mjs`.
+The Android client retries once only when safe; on legacy server deployments
+that cannot confirm request state it does not blindly repeat ambiguous requests.
+
+2026-12-28: anonymous auth, model listing and a short fast chat on the
+existing deployed service succeeded (HTTP 200); active allowed models were
+GPT-OSS 20B and 120B. The exact cause of the earlier intermittent client timeout
+was not reproduced. The updated server has not yet been deployed; admin login
+is required. Run local Android unit tests and release assembly on the PC before publication.

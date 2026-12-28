@@ -10,6 +10,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
+import java.util.UUID
+import java.io.IOException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -50,7 +52,7 @@ private class CloudSession(context: Context) {
 internal class GroqEngine(context: Context) {
     private val sessions = CloudSession(context)
     private val http = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(150, TimeUnit.SECONDS).callTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(85, TimeUnit.SECONDS).callTimeout(95, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
     private val shortHttp = http.newBuilder().connectTimeout(8,TimeUnit.SECONDS).readTimeout(22,TimeUnit.SECONDS).callTimeout(25,TimeUnit.SECONDS).build()
     private val media = "application/json; charset=utf-8".toMediaType()
@@ -64,6 +66,7 @@ internal class GroqEngine(context: Context) {
         return builder.build()
     }
     private class CloudError(val code:Int, message:String):IllegalStateException(message)
+    private class AuthTransport(cause:IOException):IOException("Не удалось подключиться к авторизации Supabase",cause)
     private fun checkResponse(response: Response) {
         if (response.isSuccessful) return
         val detail=runCatching{JSONObject(response.peekBody(4096).string()).optString("error")}.getOrDefault("")
@@ -72,6 +75,7 @@ internal class GroqEngine(context: Context) {
             401 -> "Сессия истекла. Повторите подключение"
             403 -> "Облачный сервер запретил доступ"
             422 -> "Анонимная авторизация Supabase недоступна"
+            409 -> "Предыдущий ответ ещё готовится"
             429 -> "Достигнут лимит запросов. Попробуйте позже"
             400 -> "Запрос не поддерживается"
             404 -> "Серверная функция alex-chat не найдена"
@@ -95,10 +99,10 @@ internal class GroqEngine(context: Context) {
         sessions.save(next)
         return next.getString("access_token")
     }
-    private fun open(payload: JSONObject, track:Boolean=true, stopped: () -> Boolean = {false}): Response {
+    private fun open(payload: JSONObject, track:Boolean=true, short:Boolean=false, stopped: () -> Boolean = {false}): Response {
         fun execute(force: Boolean): Response {
-            val t = token(force)
-            val call = (if(track)http else shortHttp).newCall(request("/functions/v1/alex-chat", payload, t))
+            val t = try{token(force)}catch(e:IOException){if(e is javax.net.ssl.SSLException)throw e;throw AuthTransport(e)}
+            val call = (if(track&&!short)http else shortHttp).newCall(request("/functions/v1/alex-chat", payload, t))
             if(track)running = call
             if (stopped()) call.cancel()
             return call.execute()
@@ -118,41 +122,101 @@ internal class GroqEngine(context: Context) {
         if(thread!=null)payload.put("thread_id",thread)
         open(payload,track=false).use{r->checkResponse(r);check(JSONObject(r.body?.string()?:"{}").optBoolean("ok")){"Сервер не подтвердил удаление"}}
     }
+    private fun pause(stopped: () -> Boolean, millis:Long): Boolean {
+        var left=millis
+        while(left>0&&!stopped()){
+            val step=minOf(left,100L)
+            Thread.sleep(step)
+            left-=step
+        }
+        return !stopped()
+    }
+    private fun requestStatus(id:String,thread:String,stopped:()->Boolean):JSONObject? {
+        return try{
+            open(JSONObject().put("action","request_status").put("request_id",id).put("thread_id",thread),short=true,stopped=stopped).use { r ->
+                if(!r.isSuccessful)null else JSONObject(r.body?.string()?:"{}")
+            }
+        }catch(e:Exception){null}
+    }
+    private fun streamOnce(payload:JSONObject, stopped:()->Boolean, emit:(String)->Unit) {
+        open(payload,stopped=stopped).use { r ->
+            checkResponse(r)
+            if(r.header("Content-Type").orEmpty().contains("application/json",ignoreCase=true)){
+                val json=JSONObject(r.body?.string()?:error("Пустой ответ"))
+                val answer=json.optString("answer")
+                check(json.optBoolean("done")&&answer.isNotBlank()&&answer!="null"){"Сервер не подтвердил полный ответ"}
+                if(!stopped())emit(answer)
+                return
+            }
+            val source = r.body?.source() ?: error("Пустой ответ")
+            var done = false
+            while (!stopped()) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val data = line.substring(5).trim()
+                if(data.isEmpty())continue
+                if(data=="[DONE]"){done=true;break}
+                val json = JSONObject(data)
+                if (json.has("error")) error(json.optString("error","Ответ прерван"))
+                val delta = json.optString("delta").ifBlank{json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty()}
+                if (delta.isNotEmpty() && delta != "null") emit(delta)
+                if (json.optBoolean("done")) { done = true; break }
+            }
+            check(done || stopped()) { "Ответ прерван" }
+        }
+    }
     fun stream(mode: String, thread: String, prompt: String, max: Int, voice: Boolean, stopped: () -> Boolean, emit: (String) -> Unit) {
+        var id=UUID.randomUUID().toString()
         val payload = JSONObject().put("action","chat").put("mode",mode).put("voice",voice).put("thread_id",thread)
-            .put("prompt",prompt).put("max_tokens",max).put("response_format","json")
-            .put("model",if(mode=="fast"||mode=="auto"&&(voice||prompt.length<=100))"llama-3.1-8b-instant" else "llama-3.3-70b-versatile")
+            .put("prompt",prompt).put("max_tokens",max).put("response_format","json").put("request_id",id)
+        var emitted=false
         try {
-            if (stopped()) return
-            open(payload,stopped=stopped).use { r ->
-                checkResponse(r)
-                if(r.header("Content-Type").orEmpty().contains("application/json",ignoreCase=true)){
-                    val json=JSONObject(r.body?.string()?:error("Пустой ответ"))
-                    val answer=json.optString("answer")
-                    check(json.optBoolean("done")&&answer.isNotBlank()&&answer!="null"){"Сервер не подтвердил полный ответ"}
-                    if(!stopped())emit(answer)
+            for(attempt in 0..1){
+                if(stopped())return
+                try{
+                    streamOnce(payload,stopped){delta->emitted=true;emit(delta)}
                     return
+                }catch(e:Exception){
+                    if(stopped())return
+                    if(emitted||attempt==1||!isTransient(e))throw e
+                    // A connection can break after the answer was saved. Ask the server first;
+                    // a legacy server without request_status must not receive an ambiguous retry.
+                    if(!pause(stopped,700L))return
+                    if(e is AuthTransport)continue // no chat request was sent
+                    var state=requestStatus(id,thread,stopped)
+                    for(poll in 0..1){
+                        if(state?.optString("state")!="pending")break
+                        if(!pause(stopped,1400L))return
+                        state=requestStatus(id,thread,stopped)
+                    }
+                    if(stopped())return
+                    when(state?.optString("state")){
+                        "done"->{
+                            val answer=state?.optString("answer").orEmpty()
+                            if(answer.isNotBlank()&&answer!="null"){emit(answer);return}
+                            throw e
+                        }
+                        "missing"->Unit // replay same ID, never create a second turn
+                        "failed"->{
+                            id=UUID.randomUUID().toString()
+                            payload.put("request_id",id)
+                        }
+                        else->{
+                            // DNS/connect failures happen before delivery; other failures may
+                            // have already committed on an older deployment.
+                            if(e !is java.net.UnknownHostException && e !is java.net.ConnectException)throw e
+                        }
+                    }
                 }
-                val source = r.body?.source() ?: error("Пустой ответ")
-                var done = false
-                while (!stopped()) {
-                    val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.substring(5).trim()
-                    if(data.isEmpty())continue
-                    if(data=="[DONE]"){done=true;break}
-                    val json = JSONObject(data)
-                    if (json.has("error")) error(json.optString("error","Ответ прерван"))
-                    val delta = json.optString("delta").ifBlank{json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty()}
-                    if (delta.isNotEmpty() && delta != "null") emit(delta)
-                    if (json.optBoolean("done")) { done = true; break }
-                }
-                check(done || stopped()) { "Ответ прерван" }
             }
         } finally { running = null }
     }
+    private fun isTransient(e:Exception):Boolean =
+        (e is IOException && e !is javax.net.ssl.SSLException) ||
+            (e is CloudError && e.code in setOf(408,409,500,502,503,504))
     companion object {
         fun describe(e:Throwable):String = when(e){
+            is AuthTransport -> "Сбой авторизации Supabase. Проверьте интернет или VPN"
             is java.net.UnknownHostException -> "Нет доступа к адресу Supabase. Проверьте интернет или VPN"
             is javax.net.ssl.SSLException -> "Ошибка защищённого соединения с Supabase"
             is java.net.SocketTimeoutException -> "Сервер Supabase не ответил вовремя"
@@ -168,3 +232,4 @@ internal class GroqEngine(context: Context) {
         }
     }
 }
+
