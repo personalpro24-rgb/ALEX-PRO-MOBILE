@@ -10,6 +10,7 @@ import android.util.Base64
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
@@ -77,6 +78,9 @@ internal class GroqEngine(context: Context) {
     private fun request(path: String, data: JSONObject, token: String? = null): Request {
         val builder = Request.Builder().url(BuildConfig.SUPABASE_URL + path)
             .header("apikey", BuildConfig.SUPABASE_PUBLIC_KEY)
+            .header("Accept", "application/json")
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-store")
             .post(data.toString().toRequestBody(media))
         if (token != null) builder.header("Authorization", "Bearer $token")
         return builder.build()
@@ -162,49 +166,61 @@ internal class GroqEngine(context: Context) {
         }
         return !stopped()
     }
-    private fun requestStatus(id:String,thread:String,stopped:()->Boolean,route:CloudRoute):JSONObject? {
+    // Distinct PostgREST GET endpoint; the same user token and original TLS hostname.
+    // It may only read the authenticated user's exact request, never generate a reply.
+    private fun recoveryStatus(id:String,thread:String,stopped:()->Boolean,route:CloudRoute):JSONObject? {
+        val trace=CloudTrace()
+        val path=(BuildConfig.SUPABASE_URL + "/rest/v1/rpc/alex_chat_recover").toHttpUrl().newBuilder()
+            .addQueryParameter("p_request",id).addQueryParameter("p_thread",thread).build()
+        fun execute(force:Boolean):Response {
+            val t=token(force,route,true,stopped,{})
+            val req=Request.Builder().url(path).get()
+                .header("apikey",BuildConfig.SUPABASE_PUBLIC_KEY).header("Authorization","Bearer $t")
+                .header("Accept","application/json").header("Accept-Encoding","identity").header("Cache-Control","no-store")
+                .tag(CloudTrace::class.java,trace).build()
+            val call=transport.client(route,true).newCall(req)
+            call.timeout().timeout(8,TimeUnit.SECONDS)
+            running=call
+            if(stopped())call.cancel()
+            return call.execute()
+        }
+        try {
+            var response=execute(false)
+            if(response.code==401){response.close();if(stopped())return null;response=execute(true)}
+            response.use { r ->
+                if(r.isSuccessful) return JSONObject(r.body?.string() ?: throw IOException("Empty recovery status"))
+                // Compatibility with deployments that have not installed the read-only RPC.
+                if(r.code !in setOf(400,403,404,405))return null
+            }
+        } catch(e:javax.net.ssl.SSLException){throw e}
+          catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth&&!e.safeBeforeSend)throw e;return null}
+          catch(e:Exception){return null}
+        return edgeStatus(id,thread,stopped,route)
+    }
+    private fun edgeStatus(id:String,thread:String,stopped:()->Boolean,route:CloudRoute):JSONObject? {
         return try{
             open(JSONObject().put("action","request_status").put("request_id",id).put("thread_id",thread),short=true,stopped=stopped,route=route).use { r ->
                 if(!r.isSuccessful)null else JSONObject(r.body?.string()?:"{}")
             }
-        }catch(e:Exception){null}
+        }catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth&&!e.safeBeforeSend)throw e;null}
+         catch(e:javax.net.ssl.SSLException){throw e}
+         catch(e:Exception){null}
     }
-    private fun streamOnce(payload:JSONObject, stopped:()->Boolean, route:CloudRoute, progress:(String)->Unit, emit:(String)->Unit) {
+    private fun responseOnce(payload:JSONObject, stopped:()->Boolean, route:CloudRoute, progress:(String)->Unit):String? {
         val trace=CloudTrace()
         try {
-        open(payload,stopped=stopped,route=route,trace=trace,progress=progress).use { r ->
-            checkResponse(r)
-            if(r.header("Content-Type").orEmpty().contains("application/json",ignoreCase=true)){
-                val json=JSONObject(r.body?.string()?:error("Пустой ответ"))
-                val answer=json.optString("answer")
-                check(json.optBoolean("done")&&answer.isNotBlank()&&answer!="null"){"Сервер не подтвердил полный ответ"}
-                if(!stopped())emit(answer)
-                return
+            open(payload,stopped=stopped,route=route,trace=trace,progress=progress).use { r ->
+                checkResponse(r)
+                progress("Получаю ответ…")
+                return CloudReply.decode(r,stopped)
             }
-            val source = r.body?.source() ?: error("Пустой ответ")
-            var done = false
-            while (!stopped()) {
-                val line = source.readUtf8Line() ?: break
-                if (!line.startsWith("data:")) continue
-                val data = line.substring(5).trim()
-                if(data.isEmpty())continue
-                if(data=="[DONE]"){done=true;break}
-                val json = JSONObject(data)
-                if (json.has("error")) error(json.optString("error","Ответ прерван"))
-                val delta = json.optString("delta").ifBlank{json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty()}
-                if (delta.isNotEmpty() && delta != "null") emit(delta)
-                if (json.optBoolean("done")) { done = true; break }
-            }
-            check(done || stopped()) { "Ответ прерван" }
-        }
         } catch(e:CloudNetworkFailure) { throw e }
           catch(e:IOException) { throw CloudNetworkFailure(e,trace,route) }
     }
     fun stream(mode: String, thread: String, prompt: String, max: Int, voice: Boolean, stopped: () -> Boolean, progress: (String) -> Unit = {}, emit: (String) -> Unit) {
-        var id=UUID.randomUUID().toString()
+        val id=UUID.randomUUID().toString()
         val payload = JSONObject().put("action","chat").put("mode",mode).put("voice",voice).put("thread_id",thread)
             .put("prompt",prompt).put("max_tokens",max).put("response_format","json").put("request_id",id)
-        var emitted=false
         var route=route()
         val network=runCatching { connectivity.activeNetwork }.getOrNull()
         progress("Подключаюсь…")
@@ -212,45 +228,46 @@ internal class GroqEngine(context: Context) {
             for(attempt in 0..1){
                 if(stopped())return
                 try{
-                    streamOnce(payload,stopped,route,progress){delta->emitted=true;emit(delta)}
-                    if(!stopped())rememberRoute(route,network)
+                    val answer=responseOnce(payload,stopped,route,progress)
+                    if(!stopped()&&answer!=null){rememberRoute(route,network);emit(answer)}
                     return
                 }catch(e:Exception){
                     if(stopped())return
-                    if(emitted||attempt==1||!isTransient(e))throw e
+                    if(!isTransient(e))throw e
                     if(e is CloudNetworkFailure && e.auth && !e.safeBeforeSend)throw e
-                    // A connection can break after the answer was saved. Ask the server first;
-                    // a legacy server without request_status must not receive an ambiguous retry.
                     route=route.alternate()
                     transport.evict(route)
-                    progress("Повторное подключение…")
-                    if(!pause(stopped,350L))return
-                    // Never re-send an ambiguous signup or refresh. A pre-send network
-                    // failure is safe to retry, including for authorization.
-                    if(e is CloudNetworkFailure && e.safeBeforeSend)continue
-                    var state=requestStatus(id,thread,stopped,route)
-                    for(poll in 0..1){
-                        if(state?.optString("state")!="pending")break
-                        if(!pause(stopped,1400L))return
-                        state=requestStatus(id,thread,stopped,route)
+                    if(e is CloudNetworkFailure && e.safeBeforeSend && attempt==0){
+                        progress("Повторное подключение…")
+                        continue
                     }
-                    if(stopped())return
-                    when(state?.optString("state")){
-                        "done"->{
-                            val answer=state?.optString("answer").orEmpty()
-                            if(answer.isNotBlank()&&answer!="null"){rememberRoute(route,network);emit(answer);return}
-                            throw e
+                    // Even after the last generation attempt, recover the saved reply first.
+                    // Never generate with a second request ID.
+                    progress("Восстанавливаю сохранённый ответ…")
+                    val policy=CloudRecoveryPolicy(attempt==0)
+                    var replay=false
+                    for(poll in 0..5){
+                        if(stopped())return
+                        if(poll>0&&!pause(stopped,if(policy.sawPending)2200L else 500L))return
+                        val state=recoveryStatus(id,thread,stopped,route)
+                        if(stopped())return
+                        val kind=state?.optString("state")
+                        if(policy.observe(kind)){replay=true;break}
+                        when(kind){
+                            "done"->{
+                                val answer=CloudReply.completed(state)
+                                if(answer!=null){rememberRoute(route,network);emit(answer);return}
+                            }
+                            "pending"->progress("Сервер готовит ответ…")
+                            "failed","closed","conflict"->throw e
                         }
-                        "missing"->Unit // replay same ID, never create a second turn
-                        "failed"->{
-                            id=UUID.randomUUID().toString()
-                            payload.put("request_id",id)
-                        }
-                        else->{
-                            // Do not blindly replay a possibly committed turn.
-                            throw e
-                        }
+                        // A read-only recovery can be attempted on either transport,
+                        // even when the generation response used the other one.
+                        route=route.alternate()
+                        transport.evict(route)
                     }
+                    if(replay)continue
+                    throw e
                 }
             }
         } finally { running = null }

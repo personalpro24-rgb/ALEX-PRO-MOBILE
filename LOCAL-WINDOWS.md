@@ -73,3 +73,19 @@ mobile data. Report exact stage if an affected network still fails.
 ### Publication follow-up
 
 3.2.0 uses versionCode 33 instead of 32 to avoid an equal-code collision with locally built 3.1.5 installations (which may already carry code 32). Rebuild, install/test with the existing local signing key, then explicitly enable the first publication if rotation is required. Do not remove the installed app on signature mismatch. The current public reference is v3.1.4; publication must produce v3.2.0 with ALEX-PRO-Mobile-33.apk and version.json. No key change or GitHub Actions.
+
+### 3.2.1 / code 34 — lost response recovery
+Live gateway logs on 28 December showed successful alex-chat invocations and
+successful alex_chat_finish_usage RPCs despite reported client read failures.
+3.2.0 already requested JSON; SSE was only a compatibility reader.
+3.2.1 explicitly requests uncompressed JSON, buffers JSON or legacy SSE until
+complete, limits body reads after response headers, then queries a separate
+read-only PostgREST RPC via GET on the same HTTPS origin. It changes transport
+if necessary, retrieves only the authenticated user's exact request and
+never regenerates with a new request ID. Two consecutive missing statuses
+may trigger one same-ID replay; pending or ambiguous states cannot.
+The recovery RPC migration is installed on the existing Supabase project.
+No underlying table grants, auth settings, keys or provider secrets changed.
+No external relay is enabled; this does not cover a total outage of the
+Supabase hostname. Test affected Wi-Fi and cellular on real Android before
+publication. The current public reference remains v3.1.4.
