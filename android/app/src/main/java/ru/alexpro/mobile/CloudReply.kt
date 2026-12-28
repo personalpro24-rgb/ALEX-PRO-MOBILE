@@ -15,7 +15,10 @@ internal object CloudReply {
         val source=body.source()
         // Once headers arrive, the complete response is already available on the server.
         // Do not wait another full model timeout for a broken response body.
-        source.timeout().timeout(12,TimeUnit.SECONDS)
+        // Okio in-memory/test sources use Timeout.NONE, which rejects timeout() calls.
+        // Real network sources still receive a bounded read timeout.
+        val bodyTimeout = source.timeout()
+        if (bodyTimeout !== okio.Timeout.NONE) bodyTimeout.timeout(12,TimeUnit.SECONDS)
         val type=response.header("Content-Type").orEmpty()
         if(type.contains("application/json",ignoreCase=true)){
             val buffer=okio.Buffer()
