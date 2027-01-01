@@ -16,8 +16,8 @@ android {
         buildConfigField("String", "SUPABASE_URL", "\"https://xomrrnbupctoqsnyport.supabase.co\"")
         buildConfigField("String", "SUPABASE_GATEWAY_URL", "\"https://alex-pro-gateway.personalpro24.workers.dev\"")
         buildConfigField("String", "SUPABASE_PUBLIC_KEY", "\"sb_publishable_ghZfc_5KbYXRwUaH6-VdUg_XVEzgAyI\"")
-        versionCode = 35
-        versionName = "3.2.2"
+        versionCode = 37
+        versionName = "3.2.4"
     }
     packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }
     buildTypes { release { isMinifyEnabled = false } }

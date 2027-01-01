@@ -112,18 +112,28 @@ internal class GroqEngine(context: Context) {
         val body = if (refresh.isBlank()) JSONObject() else JSONObject().put("refresh_token", refresh)
         // Do not create a new identity on refresh failures; preserve history.
         progress("Авторизация…")
-        val trace = CloudTrace()
-        val call = transport.client(route,true).newCall(request(route,path,body).newBuilder().tag(CloudTrace::class.java,trace).build())
-        if (track) running = call
-        if (stopped()) call.cancel()
-        val next = try {
+        fun authenticate(authRoute: CloudRoute): JSONObject {
+            val trace = CloudTrace()
+            val call = transport.auth(authRoute).newCall(request(authRoute,path,body).newBuilder().tag(CloudTrace::class.java,trace).build())
+            if (track) running = call
+            if (stopped()) call.cancel()
+            return try {
             call.execute().use { r ->
                 checkResponse(r)
                 val raw = r.body?.string() ?: error("Пустой ответ авторизации Supabase")
                 runCatching { JSONObject(raw) }.getOrElse { error("Некорректный ответ авторизации Supabase") }
             }
-        } catch (e: IOException) { throw CloudNetworkFailure(e,trace,route,auth=true) }
-          catch (e: CloudError) { throw CloudAuthError(e) }
+            } catch (e: IOException) { throw CloudNetworkFailure(e,trace,authRoute,auth=true) }
+              catch (e: CloudError) { throw CloudAuthError(e) }
+        }
+        val next = try { authenticate(CloudAuthPolicy.first) }
+        catch (e: CloudNetworkFailure) {
+            // Auth POSTs are not idempotent. Never replay if headers/body could
+            // already have reached the server, or on TLS/cancellation errors.
+            if (!CloudAuthPolicy.canFallback(e,stopped())) throw e
+            transport.evict(CloudAuthPolicy.fallback)
+            authenticate(CloudAuthPolicy.fallback)
+        }
         check(next.optString("access_token").isNotBlank() && next.optString("refresh_token").isNotBlank()) {
             "Supabase не вернул токены сессии"
         }
@@ -163,7 +173,7 @@ internal class GroqEngine(context: Context) {
                 return value
             } catch(e: Exception) {
                 val failure=if(e is IOException && e !is CloudNetworkFailure) CloudNetworkFailure(e,trace,selected) else e
-                val safelyRepeat=if(failure is CloudNetworkFailure && failure.auth) failure.safeBeforeSend
+                val safelyRepeat=if(failure is CloudNetworkFailure && failure.auth) false
                     else readOnly || (failure is CloudNetworkFailure && failure.safeBeforeSend)
                 if(attempt!=0 || !safelyRepeat || !isTransient(failure))throw failure
                 selected=selected.alternate()
@@ -223,7 +233,7 @@ internal class GroqEngine(context: Context) {
                 if(r.code !in setOf(400,403,404,405))return null
             }
         } catch(e:javax.net.ssl.SSLException){throw e}
-          catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth&&!e.safeBeforeSend)throw e;return null}
+          catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth)throw e;return null}
           catch(e:CloudAuthError){throw e}
           catch(e:Exception){return null}
         return edgeStatus(id,thread,stopped,route)
@@ -233,7 +243,7 @@ internal class GroqEngine(context: Context) {
             open(JSONObject().put("action","request_status").put("request_id",id).put("thread_id",thread),short=true,stopped=stopped,route=route).use { r ->
                 if(!r.isSuccessful)null else JSONObject(r.body?.string()?:"{}")
             }
-        }catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth&&!e.safeBeforeSend)throw e;null}
+        }catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth)throw e;null}
          catch(e:CloudAuthError){throw e}
          catch(e:javax.net.ssl.SSLException){throw e}
          catch(e:Exception){null}
@@ -266,7 +276,7 @@ internal class GroqEngine(context: Context) {
                 }catch(e:Exception){
                     if(stopped())return
                     if(!isTransient(e))throw e
-                    if(e is CloudNetworkFailure && e.auth && !e.safeBeforeSend)throw e
+                    if(e is CloudNetworkFailure && e.auth)throw e
                     route=route.alternate()
                     transport.evict(route)
                     if(e is CloudNetworkFailure && e.safeBeforeSend && attempt==0){
