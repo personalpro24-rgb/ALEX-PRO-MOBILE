@@ -89,3 +89,38 @@ No underlying table grants, auth settings, keys or provider secrets changed.
 No external relay is enabled; this does not cover a total outage of the
 Supabase hostname. Test affected Wi-Fi and cellular on real Android before
 publication. The current public reference remains v3.1.4.
+
+
+### 3.2.2 / code 35 — independent HTTPS gateway (2027-01-01)
+
+- Fixed owner-controlled Cloudflare Worker origin:
+  `https://alex-pro-gateway.personalpro24.workers.dev`. Wi-Fi/VPN prefers
+  this route, cellular prefers direct Supabase. Each has independent connection
+  pools, standard TLS verification, no redirects and no automatic OkHttp POST
+  replay. A cached working route is scoped to the current Android network.
+- Both routes use the original encrypted session and exact same request UUID.
+  Ambiguous chat responses use the authenticated read-only recovery RPC first.
+  A resend uses the same UUID only after two consecutive confirmed missing
+  states; pending never permits a resend. Auth and memory/delete mutations
+  are not blindly repeated after transmission.
+- The active original Worker was tested with an isolated anonymous identity:
+  health, rejection of unauthorized calls and unrelated paths, signup,
+  refresh (same identity), chat JSON, recovery over both origins, same-ID
+  replay, unauthorized recovery and deletion of the test thread all passed.
+  The actual phone Wi-Fi test is still required.
+- Before a public release, replace the original Worker code with
+  `gateway/worker.mjs` (Cloudflare Workers → alex-pro-gateway → Edit code →
+  Deploy). Its /health must report version 2. This candidate restricts the
+  project key, methods, query parameters, anonymous auth, request/response
+  sizes and chat UUIDs, buffers valid JSON and turns off caching. Unit tests:
+  `node --test gateway/worker.test.mjs`. Disable sensitive request logging
+  and use signup rate limiting if available. The Worker handles bearer tokens
+  and chat in transit; never put Groq or service-role credentials there.
+  Re-run the isolated live checks after replacing the Worker.
+- Build on PC using GitHub PRO Desktop (project ALEX-PRO-MOBILE, local-windows,
+  android/). Disable publication, keep the same existing local signing key,
+  run Gradle unit tests and assembleRelease. Install code 35 over the existing
+  app; do not uninstall or rotate the key. Test text, voice, existing history,
+  memory, deletion and Wi-Fi with/without VPN plus mobile data. Only then enable
+  publication; APK name ALEX-PRO-Mobile-35.apk, tag v3.2.2 and version.json.
+  No GitHub Actions. The Android SDK is not present in the editing environment.

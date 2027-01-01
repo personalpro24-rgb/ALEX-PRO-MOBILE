@@ -65,8 +65,8 @@ internal class GroqEngine(context: Context) {
             transport.reset(); lastNetwork = network; preferredRoute = null
         }
         val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
-        return preferredRoute ?: if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) CloudRoute.COMPATIBLE else CloudRoute.NORMAL
+        return preferredRoute ?: CloudRoute.initial(caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
     }
     @Synchronized private fun rememberRoute(route: CloudRoute, network: Network?) {
         if (network != null && network == lastNetwork && network == runCatching { connectivity.activeNetwork }.getOrNull())
@@ -75,8 +75,8 @@ internal class GroqEngine(context: Context) {
     private val media = "application/json; charset=utf-8".toMediaType()
     @Volatile private var running: Call? = null
     fun stop() { running?.cancel() }
-    private fun request(path: String, data: JSONObject, token: String? = null): Request {
-        val builder = Request.Builder().url(BuildConfig.SUPABASE_URL + path)
+    private fun request(route: CloudRoute, path: String, data: JSONObject, token: String? = null): Request {
+        val builder = Request.Builder().url(route.url(path))
             .header("apikey", BuildConfig.SUPABASE_PUBLIC_KEY)
             .header("Accept", "application/json")
             .header("Accept-Encoding", "identity")
@@ -86,6 +86,7 @@ internal class GroqEngine(context: Context) {
         return builder.build()
     }
     private class CloudError(val code:Int, message:String):IllegalStateException(message)
+    private class CloudAuthError(cause: Throwable):IllegalStateException("Не удалось подтвердить авторизацию. Сессия сохранена; повторите позже.", cause)
     private fun checkResponse(response: Response) {
         if (response.isSuccessful) return
         val detail=runCatching{JSONObject(response.peekBody(4096).string()).optString("error")}.getOrDefault("")
@@ -112,7 +113,7 @@ internal class GroqEngine(context: Context) {
         // Do not create a new identity on refresh failures; preserve history.
         progress("Авторизация…")
         val trace = CloudTrace()
-        val call = transport.client(route,true).newCall(request(path,body).newBuilder().tag(CloudTrace::class.java,trace).build())
+        val call = transport.client(route,true).newCall(request(route,path,body).newBuilder().tag(CloudTrace::class.java,trace).build())
         if (track) running = call
         if (stopped()) call.cancel()
         val next = try {
@@ -122,6 +123,7 @@ internal class GroqEngine(context: Context) {
                 runCatching { JSONObject(raw) }.getOrElse { error("Некорректный ответ авторизации Supabase") }
             }
         } catch (e: IOException) { throw CloudNetworkFailure(e,trace,route,auth=true) }
+          catch (e: CloudError) { throw CloudAuthError(e) }
         check(next.optString("access_token").isNotBlank() && next.optString("refresh_token").isNotBlank()) {
             "Supabase не вернул токены сессии"
         }
@@ -135,9 +137,9 @@ internal class GroqEngine(context: Context) {
                      trace: CloudTrace = CloudTrace(), progress: (String) -> Unit = {}): Response {
         fun execute(force: Boolean): Response {
             val t = token(force,route,track,stopped,progress)
-            progress("Ожидаю ответ…")
+            progress(if (route == CloudRoute.GATEWAY) "Ожидаю ответ через шлюз…" else "Ожидаю ответ…")
             val call = transport.client(route,short||!track).newCall(
-                request("/functions/v1/alex-chat",payload,t).newBuilder().tag(CloudTrace::class.java,trace).build())
+                request(route,"/functions/v1/alex-chat",payload,t).newBuilder().tag(CloudTrace::class.java,trace).build())
             if(track)running = call
             if (stopped()) call.cancel()
             return try { call.execute() } catch(e:IOException) { throw CloudNetworkFailure(e,trace,route) }
@@ -148,14 +150,42 @@ internal class GroqEngine(context: Context) {
         if (stopped()) error("Генерация остановлена")
         return execute(true)
     }
-    fun getMemory(): JSONObject = open(JSONObject().put("action","memory_get"),track=false).use { r -> checkResponse(r); JSONObject(r.body?.string() ?: "{}") }
+    private fun <T> auxiliary(payload: JSONObject, readOnly: Boolean, decode: (Response) -> T): T {
+        var selected=route()
+        val network=runCatching { connectivity.activeNetwork }.getOrNull()
+        for(attempt in 0..1){
+            val trace=CloudTrace()
+            try {
+                val value=open(payload,track=false,route=selected,trace=trace).use { r ->
+                    checkResponse(r); decode(r)
+                }
+                rememberRoute(selected,network)
+                return value
+            } catch(e: Exception) {
+                val failure=if(e is IOException && e !is CloudNetworkFailure) CloudNetworkFailure(e,trace,selected) else e
+                val safelyRepeat=if(failure is CloudNetworkFailure && failure.auth) failure.safeBeforeSend
+                    else readOnly || (failure is CloudNetworkFailure && failure.safeBeforeSend)
+                if(attempt!=0 || !safelyRepeat || !isTransient(failure))throw failure
+                selected=selected.alternate()
+                transport.evict(selected)
+            }
+        }
+        error("Нет подключения")
+    }
+    fun getMemory(): JSONObject = auxiliary(JSONObject().put("action","memory_get"),true) { r ->
+        JSONObject(r.body?.string() ?: "{}")
+    }
     fun saveMemory(value: String, enabled: Boolean) {
-        open(JSONObject().put("action","memory").put("memory",if(enabled)value else "__ALEX_MEMORY_DISABLED__"),track=false).use { r -> checkResponse(r); check(JSONObject(r.body?.string() ?: "{}").optBoolean("ok")) }
+        auxiliary(JSONObject().put("action","memory").put("memory",if(enabled)value else "__ALEX_MEMORY_DISABLED__"),false) { r ->
+            check(JSONObject(r.body?.string() ?: "{}").optBoolean("ok"))
+        }
     }
     fun deleteChats(thread: String?) {
         val payload=JSONObject().put("action","delete")
         if(thread!=null)payload.put("thread_id",thread)
-        open(payload,track=false).use{r->checkResponse(r);check(JSONObject(r.body?.string()?:"{}").optBoolean("ok")){"Сервер не подтвердил удаление"}}
+        auxiliary(payload,false) { r ->
+            check(JSONObject(r.body?.string() ?: "{}").optBoolean("ok")){"Сервер не подтвердил удаление"}
+        }
     }
     private fun pause(stopped: () -> Boolean, millis:Long): Boolean {
         var left=millis
@@ -166,11 +196,11 @@ internal class GroqEngine(context: Context) {
         }
         return !stopped()
     }
-    // Distinct PostgREST GET endpoint; the same user token and original TLS hostname.
+    // Distinct PostgREST GET endpoint on the selected fixed HTTPS origin; the same user token.
     // It may only read the authenticated user's exact request, never generate a reply.
     private fun recoveryStatus(id:String,thread:String,stopped:()->Boolean,route:CloudRoute):JSONObject? {
         val trace=CloudTrace()
-        val path=(BuildConfig.SUPABASE_URL + "/rest/v1/rpc/alex_chat_recover").toHttpUrl().newBuilder()
+        val path=route.url("/rest/v1/rpc/alex_chat_recover").toHttpUrl().newBuilder()
             .addQueryParameter("p_request",id).addQueryParameter("p_thread",thread).build()
         fun execute(force:Boolean):Response {
             val t=token(force,route,true,stopped,{})
@@ -194,6 +224,7 @@ internal class GroqEngine(context: Context) {
             }
         } catch(e:javax.net.ssl.SSLException){throw e}
           catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth&&!e.safeBeforeSend)throw e;return null}
+          catch(e:CloudAuthError){throw e}
           catch(e:Exception){return null}
         return edgeStatus(id,thread,stopped,route)
     }
@@ -203,6 +234,7 @@ internal class GroqEngine(context: Context) {
                 if(!r.isSuccessful)null else JSONObject(r.body?.string()?:"{}")
             }
         }catch(e:CloudNetworkFailure){if(e.isTlsFailure||e.auth&&!e.safeBeforeSend)throw e;null}
+         catch(e:CloudAuthError){throw e}
          catch(e:javax.net.ssl.SSLException){throw e}
          catch(e:Exception){null}
     }
@@ -263,8 +295,12 @@ internal class GroqEngine(context: Context) {
                         }
                         // A read-only recovery can be attempted on either transport,
                         // even when the generation response used the other one.
-                        route=route.alternate()
-                        transport.evict(route)
+                        // A reachable route reporting pending stays selected. Switch only on
+                        // an inconclusive transport read, not on a valid request state.
+                        if(kind.isNullOrBlank()){
+                            route=route.alternate()
+                            transport.evict(route)
+                        }
                     }
                     if(replay)continue
                     throw e
@@ -279,7 +315,7 @@ internal class GroqEngine(context: Context) {
         fun describe(e:Throwable):String = when(e){
             is CloudNetworkFailure -> {
                 val kind=if(e.auth) "Авторизация" else "Связь с Supabase"
-                val protocol=if(e.route==CloudRoute.COMPATIBLE) "HTTP/1.1" else "обычный режим"
+                val protocol=when(e.route){CloudRoute.GATEWAY -> "резервный HTTPS-шлюз"; CloudRoute.COMPATIBLE -> "HTTP/1.1"; CloudRoute.NORMAL -> "обычный режим"}
                 val reason=when {
                     e.isTlsFailure -> "ошибка защищённого соединения"
                     e.cause is java.net.UnknownHostException -> "DNS не разрешил адрес"
@@ -303,4 +339,5 @@ internal class GroqEngine(context: Context) {
         }
     }
 }
+
 

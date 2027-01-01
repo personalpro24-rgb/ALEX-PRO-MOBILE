@@ -14,9 +14,10 @@ android {
         targetSdk = 35
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "SUPABASE_URL", "\"https://xomrrnbupctoqsnyport.supabase.co\"")
+        buildConfigField("String", "SUPABASE_GATEWAY_URL", "\"https://alex-pro-gateway.personalpro24.workers.dev\"")
         buildConfigField("String", "SUPABASE_PUBLIC_KEY", "\"sb_publishable_ghZfc_5KbYXRwUaH6-VdUg_XVEzgAyI\"")
-        versionCode = 34
-        versionName = "3.2.1"
+        versionCode = 35
+        versionName = "3.2.2"
     }
     packaging { jniLibs { pickFirsts += "**/libc++_shared.so" } }
     buildTypes { release { isMinifyEnabled = false } }
@@ -40,5 +41,6 @@ dependencies {
     testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
+
 
 

@@ -9,9 +9,18 @@ import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
-/** Same trusted HTTPS origin and Android proxy/VPN on both routes. */
-internal enum class CloudRoute { NORMAL, COMPATIBLE;
-    fun alternate() = if (this == NORMAL) COMPATIBLE else NORMAL
+/** Fixed HTTPS origins; never follow redirects or accept a runtime proxy URL. */
+internal enum class CloudRoute { NORMAL, COMPATIBLE, GATEWAY;
+    val origin: String get() = if (this == GATEWAY) BuildConfig.SUPABASE_GATEWAY_URL else BuildConfig.SUPABASE_URL
+    fun alternate() = if (this == GATEWAY) COMPATIBLE else GATEWAY
+    fun url(path: String): String {
+        require(path in setOf("/auth/v1/signup", "/auth/v1/token?grant_type=refresh_token",
+            "/functions/v1/alex-chat", "/rest/v1/rpc/alex_chat_recover"))
+        return origin + path
+    }
+    companion object {
+        fun initial(wifiOrVpn: Boolean) = if (wifiOrVpn) GATEWAY else NORMAL
+    }
 }
 
 internal class CloudTrace : EventListener() {
@@ -36,8 +45,8 @@ internal class CloudNetworkFailure(
 internal class CloudTransport {
     private fun build(route: CloudRoute): OkHttpClient {
         val b = OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS).readTimeout(80, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS).callTimeout(88, TimeUnit.SECONDS)
+            .connectTimeout(7, TimeUnit.SECONDS).readTimeout(if (route == CloudRoute.GATEWAY) 68 else 32, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS).callTimeout(if (route == CloudRoute.GATEWAY) 75 else 40, TimeUnit.SECONDS)
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
             .connectionPool(ConnectionPool(3, 45, TimeUnit.SECONDS))
             .eventListenerFactory { call -> call.request().tag(CloudTrace::class.java) ?: EventListener.NONE }
@@ -51,17 +60,20 @@ internal class CloudTransport {
     }
     private val normal = build(CloudRoute.NORMAL)
     private val compatible = build(CloudRoute.COMPATIBLE)
-    private fun base(route: CloudRoute) = if (route == CloudRoute.NORMAL) normal else compatible
+    private val gateway = build(CloudRoute.GATEWAY)
+    private fun base(route: CloudRoute) = when (route) { CloudRoute.NORMAL -> normal; CloudRoute.COMPATIBLE -> compatible; CloudRoute.GATEWAY -> gateway }
     private val normalShort = short(normal)
     private val compatibleShort = short(compatible)
+    private val gatewayShort = short(gateway)
     private fun short(client: OkHttpClient) = client.newBuilder()
         .readTimeout(12,TimeUnit.SECONDS).callTimeout(18,TimeUnit.SECONDS).build()
     fun client(route: CloudRoute, short: Boolean): OkHttpClient =
-        if (!short) base(route) else if (route == CloudRoute.NORMAL) normalShort else compatibleShort
+        if (!short) base(route) else when (route) { CloudRoute.NORMAL -> normalShort; CloudRoute.COMPATIBLE -> compatibleShort; CloudRoute.GATEWAY -> gatewayShort }
     fun evict(route: CloudRoute) { base(route).connectionPool.evictAll() }
-    fun reset() { normal.connectionPool.evictAll(); compatible.connectionPool.evictAll() }
+    fun reset() { normal.connectionPool.evictAll(); compatible.connectionPool.evictAll(); gateway.connectionPool.evictAll() }
     companion object {
         internal fun ipv4First(addresses: List<InetAddress>): List<InetAddress> =
             addresses.sortedBy { if (it is Inet4Address) 0 else 1 }
     }
 }
+

@@ -27,7 +27,32 @@ class CloudTransportTest {
         assertEquals(normal.certificatePinner,compatible.certificatePinner)
         assertFalse(compatible.followRedirects)
         assertFalse(compatible.retryOnConnectionFailure)
-        assertEquals(CloudRoute.NORMAL,CloudRoute.COMPATIBLE.alternate())
+        val gateway = t.client(CloudRoute.GATEWAY,false)
+        assertNotSame(normal.connectionPool,gateway.connectionPool)
+        assertNotSame(compatible.connectionPool,gateway.connectionPool)
+        assertSame(normal.hostnameVerifier,gateway.hostnameVerifier)
+        assertEquals(normal.certificatePinner,gateway.certificatePinner)
+        assertFalse(gateway.followRedirects)
+        assertFalse(gateway.followSslRedirects)
+        assertFalse(gateway.retryOnConnectionFailure)
+        assertEquals(CloudRoute.GATEWAY,CloudRoute.NORMAL.alternate())
+        assertEquals(CloudRoute.GATEWAY,CloudRoute.COMPATIBLE.alternate())
+        assertEquals(CloudRoute.COMPATIBLE,CloudRoute.GATEWAY.alternate())
+        assertEquals(CloudRoute.GATEWAY,CloudRoute.initial(true))
+        assertEquals(CloudRoute.NORMAL,CloudRoute.initial(false))
+    }
+
+    @Test fun fixedOriginsAndAllowedPaths() {
+        val chat = "/functions/v1/alex-chat"
+        assertEquals("https://alex-pro-gateway.personalpro24.workers.dev"+chat,CloudRoute.GATEWAY.url(chat))
+        assertEquals(BuildConfig.SUPABASE_URL+chat,CloudRoute.NORMAL.url(chat))
+        assertEquals(BuildConfig.SUPABASE_URL+chat,CloudRoute.COMPATIBLE.url(chat))
+        for (route in CloudRoute.entries) {
+            assertTrue(route.url("/auth/v1/token?grant_type=refresh_token").startsWith("https://"))
+            assertTrue(route.url("/rest/v1/rpc/alex_chat_recover").startsWith("https://"))
+            assertThrows(IllegalArgumentException::class.java) { route.url("https://other.invalid") }
+            assertThrows(IllegalArgumentException::class.java) { route.url("/rest/v1/alex_chat_turns") }
+        }
     }
 
     @Test fun traceSeparatesPreSendFromAmbiguousFailureAndTls() {
@@ -45,3 +70,4 @@ class CloudTransportTest {
         assertTrue(tls.isTlsFailure)
     }
 }
+
